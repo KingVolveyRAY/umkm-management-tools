@@ -1,7 +1,7 @@
 import { useDeferredValue, useState } from 'react';
 import { Calculator, ChevronLeft, ChevronRight, Pencil, Plus, Search, Tags, UserRound, Wallet } from 'lucide-react';
 import {
-  Badge, Button, Card, Dialog, Empty, ErrorText, IconTile, dateLabel,
+  Badge, Button, Card, Dialog, Empty, ErrorText, IconTile, MetricValue, dateLabel,
   money, number, ResourceState, SectionHeading, shift, timeLabel, today, useOutletApi, useResource, WordTitle,
 } from './common.jsx';
 
@@ -16,10 +16,10 @@ export function ProfitPage() {
     { label: 'Total diskon', value: money(total.discount), icon: Tags, color: 'blue', detail: 'Potongan pada transaksi lunas' },
     { label: 'Total HPP tercatat', value: total.covered ? money(total.hpp) : '—', icon: Calculator, color: 'amber', detail: total.covered + ' transaksi dengan HPP lengkap' },
     { label: total.gross < 0 ? 'Rugi kotor' : 'Laba kotor', value: total.gross == null ? '—' : money(total.gross),
-      icon: Wallet, color: 'purple', detail: 'Pendapatan tercakup ' + money(total.coveredRevenue), loss: total.gross < 0 },
+      icon: Wallet, color: 'purple', detail: 'Penjualan dengan HPP ' + money(total.coveredRevenue), loss: total.gross < 0 },
   ];
   return <>
-    <SectionHeading title="Laba rugi" description="Pantau selisih pendapatan setelah diskon dan HPP transaksi per outlet." />
+    <SectionHeading title="Laba rugi" description="Laba/rugi kotor memakai penjualan setelah diskon dari transaksi dengan HPP lengkap." />
     <Card className="panel">
       <div className="filters business-filters">
         <label>Dari<input type="date" value={from} max={to} onChange={event => event.target.value && setFrom(event.target.value)} /></label>
@@ -31,13 +31,13 @@ export function ProfitPage() {
         {stats.map(({ label, value, icon, color, detail, loss }, index) => <Card className="metric" key={label} index={index}>
           <div className="metric-top"><IconTile icon={icon} color={color} /></div>
           <span className="metric-label">{label}</span>
-          <strong className={'metric-value' + (loss ? ' negative-value' : '')}>{value}</strong>
+          <MetricValue value={value} negative={loss} />
           <div className="metric-foot"><span>{detail}</span></div>
         </Card>)}
       </div>
       <Card className="panel">
-        <header className="panel-header">
-          <div><WordTitle>Laba rugi harian</WordTitle><p>HPP diambil saat transaksi dicatat.</p></div>
+        <header className="panel-header business-header">
+          <div><WordTitle>Laba rugi harian</WordTitle><p>HPP per unit saat transaksi dikalikan jumlah terjual.</p></div>
           {total.missing > 0 && <Badge color="amber">{number(total.missing)} transaksi belum punya HPP lengkap</Badge>}
         </header>
         {!report.data.rows.length ? <Empty icon={Calculator} title="Belum ada transaksi lunas" /> :

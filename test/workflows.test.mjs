@@ -10,7 +10,7 @@ import ExcelJS from 'exceljs';
 import jpeg from 'jpeg-js';
 import { createApp } from '../server/app.mjs';
 import { midtransGateway, validStaticQris } from '../server/qris.mjs';
-import { databaseSchema, initialRows, localDay, openStore } from '../server/store.mjs';
+import { databaseSchema, initialRows, localDay, openStore, shiftDay } from '../server/store.mjs';
 
 const ownerCredentials = { username: 'pemilik', password: 'example-only-owner-password' };
 const staffCredentials = { username: 'naya', password: 'example-only-staff-password' };
@@ -284,7 +284,8 @@ test('owners can manage another outlet and export scoped sales, and staff stay i
 });
 
 test('POS applies the best scheduled promotion, stores customer contacts, and snapshots HPP for profit', async t => {
-  const client = await serve(t);
+  const db = openStore(':memory:', { ownerUsername: ownerCredentials.username, ownerPassword: ownerCredentials.password });
+  const client = await serve(t, { db });
   const owner = client();
   const staff = client();
   await setupStaffAndProduct(owner, staff);
@@ -320,6 +321,9 @@ test('POS applies the best scheduled promotion, stores customer contacts, and sn
   assert.equal('phone' in first.data, false);
   const retried = await staff('/sales', { ...request, customer: { name: 'Dina', phone: '+62 812 3456 7890' } });
   assert.equal(retried.data.id, first.data.id);
+  const previousDay = shiftDay(localDay(new Date(first.data.paidAt)), -1);
+  const previousTime = new Date(previousDay + 'T12:00:00+07:00').toISOString();
+  db.prepare('UPDATE sales SET created_at=?, paid_at=?, paid_day=? WHERE id=?').run(previousTime, previousTime, previousDay, first.data.id);
 
   await owner('/owner/products/' + product.id, { ...product, costComponents: [{ name: 'Bahan baru', amount: 18000 }] }, 'PUT');
   await owner('/owner/promotions', { ...schedule, name: 'Gratis', type: 'fixed', value: 50000 });
@@ -344,13 +348,14 @@ test('POS applies the best scheduled promotion, stores customer contacts, and sn
   assert.equal(dina.phone, '+6281234567890');
   assert.equal(dina.visits, 1);
   assert.equal(dina.spent, 21000);
-  const report = (await owner('/owner/profit')).data.total;
-  assert.equal(report.covered, 2);
-  assert.equal(report.discount, 35000);
-  assert.equal(report.coveredRevenue, 21000);
-  assert.equal(report.hpp, 48000);
-  assert.equal(report.gross, -27000);
-  assert.equal(report.missing, 0);
+  const { rows, total } = (await owner('/owner/profit')).data;
+  assert.deepEqual(rows.map(row => row.hpp), [18000, 30000]);
+  assert.equal(total.covered, 2);
+  assert.equal(total.discount, 35000);
+  assert.equal(total.coveredRevenue, 21000);
+  assert.equal(total.hpp, 48000);
+  assert.equal(total.gross, -27000);
+  assert.equal(total.missing, 0);
 
   assert.equal((await staff('/sales', { ...freeRequest, requestId: randomUUID() })).status, 201);
   const names = (await owner('/owner/customers?q=Tamu')).data.rows;

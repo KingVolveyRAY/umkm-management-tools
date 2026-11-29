@@ -8,7 +8,8 @@ export function registerBusinessRoutes(app, db, owner) {
       SELECT paid_day AS day, COUNT(*) AS count, COUNT(hpp_total) AS covered,
         SUM(amount) AS revenue, SUM(discount_amount) AS discount,
         SUM(CASE WHEN hpp_total IS NOT NULL THEN amount ELSE 0 END) AS covered_revenue,
-        COALESCE(SUM(hpp_total),0) AS hpp
+        -- PostgreSQL returns NUMERIC for SUM(bigint). Use the integer parser for rupiah totals.
+        CAST(COALESCE(SUM(hpp_total),0) AS BIGINT) AS hpp
       FROM sales WHERE outlet_id = ? AND status = 'paid' AND paid_day BETWEEN ? AND ?
       GROUP BY paid_day ORDER BY paid_day DESC
     `, [req.outlet.id, from, to]);

@@ -164,6 +164,13 @@ export function Card({ children, className = '', index = 0, lift = false, as = '
   >{children}</Component>;
 }
 
+export function MetricValue({ value, negative = false }) {
+  const groups = typeof value === 'string' && /^-?Rp/.test(value) ? value.match(/[^.]+\.?/g) : null;
+  return <strong className={'metric-value' + (negative ? ' negative-value' : '')}>
+    {groups ? groups.map((group, index) => <span className="metric-value-group" key={index}>{group}</span>) : value}
+  </strong>;
+}
+
 export function Button({ kind = 'secondary', icon: Icon, children, className = '', ...props }) {
   return <button type="button" className={'button button-' + kind + ' ' + className} {...props}>
     {Icon && <Icon size={16} strokeWidth={1.8} />}

@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import {
   Avatar, Badge, Button, Card, change, DateControl, dateLabel, Dialog, Empty, ErrorText,
-  IconTile, locationStates, methodLabels, money, monthLabel, NoticeList, number, Pending, Receipt, ResourceState,
+  IconTile, locationStates, methodLabels, MetricValue, money, monthLabel, NoticeList, number, Pending, Receipt, ResourceState,
   SaleTable, SectionHeading, shift, timeLabel, today, Trend, useOutletApi, useOutletId, useResource, WordTitle,
 } from './common.jsx';
 
@@ -19,7 +19,7 @@ function Metric({ icon, color, label, value, trend, note, index, onClick }) {
       {onClick && <ArrowUpRight size={17} className="metric-arrow" />}
     </div>
     <span className="metric-label">{label}</span>
-    <strong className="metric-value">{value}</strong>
+    <MetricValue value={value} />
     <div className="metric-foot">{trend !== undefined && <Trend value={trend} />}<span>{note}</span></div>
   </Card>;
 }
@@ -240,7 +240,7 @@ export function OutletOverview({ onSelect, onAdd }) {
           </div>
         </header>
         <p className="outlet-sales-label">Pendapatan {dateLabel(day)}</p>
-        <strong className="metric-value">{money(outlet.today)}</strong>
+        <MetricValue value={money(outlet.today)} />
         <div className="outlet-summary-line"><span>{number(outlet.transactions)} transaksi</span><span>{number(outlet.present)} hadir</span></div>
         <div className="outlet-month-line">
           <span>{monthLabel(data.month)}</span><strong>{money(outlet.revenue)}{outlet.target > 0 && ' / ' + money(outlet.target)}</strong>

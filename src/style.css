@@ -125,12 +125,15 @@ button.store-card:hover { background: var(--hover); }
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space); margin: var(--space) 0; }
 .metric-grid-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .metric { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; min-height: 151px; padding: 14px 15px 13px; text-align: left; color: var(--ink); }
+.metric, .outlet-summary { container-type: inline-size; }
 button.metric:hover { border-color: #d1e0cd; box-shadow: 0 5px 15px #2e492910; }
 .metric-top { width: 100%; display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 2px; }
 .metric-arrow { color: #929e91; margin-top: 2px; }
 .metric-label { color: var(--muted); font-size: 12px; font-weight: 575; line-height: 1.35; }
-.metric-value { display: block; white-space: nowrap; font: 825 clamp(19px, 2.25vw, 30px)/1.19 var(--heading); letter-spacing: -.056em; }
-.metric-foot { margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--faint); font-size: 10.5px; line-height: 1.35; }
+.metric-value { display: block; max-inline-size: 100%; overflow-wrap: anywhere; font: 825 clamp(16px, 2.25vw, 30px)/1.19 var(--heading);
+  font-size: clamp(16px, 12cqi, 30px); letter-spacing: -.056em; }
+.metric-value-group { display: inline-block; white-space: nowrap; }
+.metric-foot { margin-top: auto; max-inline-size: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--faint); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }
 .trend { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; line-height: 1.16; padding: 3px 5px; border-radius: 5px; font-size: 10px; font-weight: 720; }
 .trend-up { color: var(--green); background: var(--green-tint); }
 .trend-down { color: #83532c; background: #f3e3ca; }
@@ -398,7 +401,6 @@ tbody tr:hover td { background: var(--hover); }
   .page-heading { align-items: flex-start; flex-direction: column; gap: 10px; margin-bottom: 17px; }
   .page-heading p { font-size: 12.5px; margin-top: 5px; }
   .metric { min-height: 135px; }
-  .metric-value { font-size: clamp(17px, 4.3vw, 27px); }
   .welcome-banner { padding: 17px; }
   .welcome-copy p { font-size: 12px; }
   .panel { padding: 15px; }
