@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import Lenis from 'lenis';
 import 'lenis/dist/lenis.css';
 import '@fontsource-variable/inter';
@@ -7,19 +7,22 @@ import '@fontsource-variable/manrope';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import {
-  ArrowRight, Bell, Box, Calculator, ChartNoAxesCombined, Check, ChevronDown, ChevronRight, ChevronsUpDown,
-  Coffee, LayoutDashboard, LogOut, Menu, Plus, Settings, ShoppingCart, Store, Tags, UserRound, Users, X,
+  ArrowRight, Bell, Box, Calculator, ChartNoAxesCombined, Check, ChevronDown, ChevronRight, ChevronsUpDown, CreditCard,
+  Coffee, LayoutDashboard, Link2, LockKeyhole, LogOut, Menu, Plus, Settings, ShieldCheck, ShoppingCart, Store, Tags, UserRound, Users, X,
   CalendarCheck,
 } from 'lucide-react';
 import {
-  api, Avatar, Brand, Button, Dialog, ErrorText, NoticeList, OutletContext, Pending, ResourceState, Toast, useOutletApi, useResource, useToast,
+  api, Avatar, Brand, Button, Dialog, ErrorText, NoticeList, OutletContext, Pending, registerAccessToken, ResourceState, Toast, useOutletApi, useResource, useToast,
 } from './common.jsx';
 import { AttendancePage, CatalogPage, OutletOverview, Overview, SalesPage, SettingsPage } from './owner.jsx';
 import { CustomersPage, ProfitPage, PromotionsPage } from './business.jsx';
 import { EmployeeAttendance, PointOfSale } from './employee.jsx';
 import { ThemeControl, useThemePreference } from './theme.jsx';
+import { BillingPage, BillingReview, PlanBanner, PlanGate } from './billing.jsx';
 import './style.css';
 import './theme.css';
+
+const ClerkAccessProvider = lazy(() => import('./clerk.jsx'));
 
 const ownerMenus = [
   { label: 'Ruang kerja', entries: [
@@ -31,16 +34,20 @@ const ownerMenus = [
   ] },
   { label: 'Manajemen', entries: [
     { id: 'produk', label: 'Produk', icon: Box },
-    { id: 'pelanggan', label: 'Pelanggan', icon: UserRound },
-    { id: 'promo', label: 'Promo', icon: Tags },
+    { id: 'pelanggan', label: 'Pelanggan', icon: UserRound, premium: true },
+    { id: 'promo', label: 'Promo', icon: Tags, premium: true },
     { id: 'karyawan', label: 'Karyawan', icon: Users },
     { id: 'pengaturan', label: 'Pengaturan', icon: Settings },
+    { id: 'langganan', label: 'Langganan', icon: CreditCard },
   ] },
 ];
 const staffMenus = [{ label: 'Ruang kerja', entries: [
   { id: 'kasir', label: 'Kasir (POS)', icon: ShoppingCart },
   { id: 'absensi-saya', label: 'Absensi saya', icon: CalendarCheck },
 ] }];
+const reviewerMenu = { label: 'Kelola', entries: [
+  { id: 'verifikasi-pembayaran', label: 'Verifikasi pembayaran', icon: ShieldCheck },
+] };
 
 function useSmoothScroll() {
   const lenis = useRef(null);
@@ -65,52 +72,131 @@ function useSmoothScroll() {
   return lenis;
 }
 
-function App() {
-  const [session, setSession] = useState(null);
+function Bootstrap() {
+  const { data, error, reload } = useResource('/session');
+  if (!data) return <div className="boot"><Brand />{error ? <ResourceState error={error} reload={reload} /> : <Pending label="Membuka ruang kerja…" />}</div>;
+  if (!data.clerkPublishableKey) return <App initialSession={data} />;
+  return <Suspense fallback={<div className="boot"><Brand /><Pending label="Membuka ruang kerja…" /></div>}>
+    <ClerkAccessProvider publishableKey={data.clerkPublishableKey}>
+      {clerk => <App initialSession={data} clerk={clerk} />}
+    </ClerkAccessProvider>
+  </Suspense>;
+}
+
+function App({ initialSession, clerk }) {
+  const [session, setSession] = useState(initialSession);
+  const [source, setSource] = useState(initialSession.user ? 'password' : null);
+  const [linking, setLinking] = useState(false);
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const [toast, notify] = useToast();
   const theme = useThemePreference();
   const lenis = useSmoothScroll();
+  const clerkRef = useRef({ clerk, linking });
+  clerkRef.current = { clerk, linking };
+  const clerkUser = clerk?.isLoaded && clerk.userId && (source !== 'password' || linking) ? clerk.userId : null;
+
   useEffect(() => {
-    let active = true;
-    const load = async () => {
+    if (!clerkUser) return undefined;
+    const controller = new AbortController();
+    const token = () => clerkRef.current.clerk.getToken();
+    const link = clerkRef.current.linking;
+    let dispose;
+    const connect = async () => {
       try {
-        const current = await api('/session');
-        if (active) setSession(current);
+        const current = await api('/auth/clerk' + (link ? '/link' : ''), {
+          method: 'POST', signal: controller.signal, token: await token(), body: { name: clerkRef.current.clerk.name?.slice(0, 70) },
+        });
+        if (controller.signal.aborted) return;
+        dispose = registerAccessToken(token);
+        setSession(current);
+        setSource('clerk');
+        setError('');
+        if (link) notify('Akun Clerk terhubung.');
       } catch (problem) {
-        if (active) setError(problem.message);
+        if (controller.signal.aborted) return;
+        if (link) notify(problem.message, 'error');
+        else setError(problem.message);
+      } finally {
+        if (!controller.signal.aborted && link) setLinking(false);
       }
     };
-    load();
-    const reset = () => setSession({ user: null });
+    connect();
+    return () => { controller.abort(); dispose?.(); };
+  }, [clerkUser, revision, notify]);
+
+  useEffect(() => {
+    const reset = () => {
+      setSession({ user: null });
+      setSource(null);
+      if (clerkRef.current.clerk?.userId) clerkRef.current.clerk.signOut().catch(problem => setError(problem.message));
+    };
     window.addEventListener('kelola:expired', reset);
-    return () => { active = false; window.removeEventListener('kelola:expired', reset); };
-  }, [revision]);
+    return () => window.removeEventListener('kelola:expired', reset);
+  }, []);
+
+  useEffect(() => {
+    if (source === 'clerk' && clerk?.isLoaded && !clerk.userId) {
+      setSession({ user: null });
+      setSource(null);
+    }
+  }, [source, clerk?.isLoaded, clerk?.userId]);
+
+  const userId = session.user?.id;
+  const checkPlan = Boolean(userId && session.plan?.state !== 'legacy');
+  useEffect(() => {
+    if (!checkPlan) return undefined;
+    const controller = new AbortController();
+    const refresh = () => api('/session', { signal: controller.signal }).then(current => {
+      if (!controller.signal.aborted && current.user?.id === userId) setSession(current);
+    }).catch(() => {});
+    const timer = setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('kelola:plan-expired', refresh);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('kelola:plan-expired', refresh);
+    };
+  }, [checkPlan, userId]);
 
   async function login(fields) {
-    const response = await api('/login', { method: 'POST', body: fields });
+    const response = await api('/login', { method: 'POST', body: fields, token: null });
+    setSource('password');
     setSession(response);
   }
 
   async function logout() {
-    await api('/logout', { method: 'POST', body: {} });
+    await api('/logout', { method: 'POST', body: {}, token: null });
+    if (clerk?.userId) await clerk.signOut();
     window.history.replaceState(null, '', location.pathname + location.search);
     setSession({ user: null });
+    setSource(null);
+    setError('');
   }
 
-  if (!session) return <div className="boot"><Brand />{error ? <ResourceState error={error} reload={() => { setError(''); setRevision(value => value + 1); }} /> : <Pending label="Membuka ruang kerja…" />}</div>;
+  if (!session.user && clerkUser) return <div className="boot"><Brand />
+    {error ? <><ResourceState error={error} reload={() => { setError(''); setRevision(value => value + 1); }} />
+      <Button onClick={logout}>Kembali ke halaman masuk</Button></> : <Pending label="Membuka ruang kerja…" />}
+  </div>;
   return <>
     {session.user
-      ? <Workspace key={session.user.id} session={session} updateSession={setSession} logout={logout} notify={notify} lenis={lenis} theme={theme} />
-      : <LoginPage login={login} theme={theme} />}
+      ? <Workspace key={session.user.id} session={session} updateSession={setSession} logout={logout} notify={notify} lenis={lenis} theme={theme}
+        connectClerk={clerk?.isLoaded && source === 'password' && session.user.role === 'owner' && !session.clerkLinked ? () => {
+          setLinking(true);
+          if (!clerk.userId) clerk.open('signin');
+        } : null} />
+      : <LoginPage login={login} theme={theme} clerk={clerk} />}
     <Toast toast={toast} />
   </>;
 }
 
-function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
+function Workspace({ session, updateSession, logout, notify, lenis, theme, connectClerk }) {
   const isOwner = session.user.role === 'owner';
-  const menus = isOwner ? ownerMenus : staffMenus;
+  const plan = session.plan;
+  const expired = plan.state === 'expired';
+  const menus = isOwner ? session.billingReviewer ? [...ownerMenus, reviewerMenu] : ownerMenus : staffMenus;
   const entries = menus.flatMap(group => group.entries);
   const [hash, setHash] = useState(() => window.location.hash.slice(1));
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -126,7 +212,7 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
   const profile = useRef(null);
   const outletMenu = useRef(null);
   const current = entries.find(entry => entry.id === hash) ?? entries[0];
-  const notices = useResource(isOwner ? '/owner/notices' : null, 8000, activeOutlet.id);
+  const notices = useResource(isOwner && !expired ? '/owner/notices' : null, 8000, activeOutlet.id);
   const roleName = isOwner ? 'Pemilik' : 'Karyawan';
 
   useEffect(() => {
@@ -161,6 +247,7 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
     setHash(id);
     setMobileOpen(false);
   }
+  const upgrade = () => navigate('langganan');
   function link(event, page) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -185,6 +272,7 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
   function addOutlet() {
     if (outletMenu.current) outletMenu.current.open = false;
     setMobileOpen(false);
+    if (!plan.full) { upgrade(); return; }
     setAddingOutlet(true);
   }
 
@@ -194,10 +282,10 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
       content = <Overview session={outletSession} navigate={navigate} openNotices={openNotices} />;
       break;
     case 'semua-outlet':
-      content = <OutletOverview onSelect={selectOutlet} onAdd={addOutlet} />;
+      content = <OutletOverview onSelect={selectOutlet} onAdd={addOutlet} full={plan.full} />;
       break;
     case 'penjualan':
-      content = <SalesPage />;
+      content = <SalesPage full={plan.full} upgrade={upgrade} notify={notify} />;
       break;
     case 'laba-rugi':
       content = <ProfitPage />;
@@ -220,11 +308,20 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
     case 'pengaturan':
       content = <SettingsPage updateSession={updateSession} notify={notify} />;
       break;
+    case 'langganan':
+      content = <BillingPage session={session} notify={notify} />;
+      break;
+    case 'verifikasi-pembayaran':
+      content = <BillingReview notify={notify} />;
+      break;
     case 'absensi-saya':
       content = <EmployeeAttendance session={session} notify={notify} />;
       break;
     default:
       content = <PointOfSale session={session} notify={notify} />;
+  }
+  if ((expired && !['langganan', 'verifikasi-pembayaran'].includes(current.id)) || (current.premium && !plan.full)) {
+    content = <PlanGate title={current.label} expired={expired} upgrade={isOwner ? upgrade : null} price={plan.monthlyPrice} />;
   }
 
   return <OutletContext.Provider value={isOwner ? activeOutlet.id : null}><div className="workspace">
@@ -249,7 +346,9 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
             <span className="store-copy"><strong>{outlet.name}</strong><small>{outlet.outlet}</small></span>
             {outlet.id === activeOutlet.id && <Check size={16} aria-label="Aktif" />}
           </button>)}
-          <button type="button" className="outlet-option outlet-add" onClick={addOutlet}><Plus size={17} />Tambah outlet</button>
+          <button type="button" className="outlet-option outlet-add" onClick={addOutlet}>
+            {plan.full ? <Plus size={17} /> : <LockKeyhole size={17} />}Tambah outlet
+          </button>
         </div>
       </details> : <div className="store-card">
         <span className="store-icon"><Coffee size={19} strokeWidth={1.75} /></span>
@@ -262,6 +361,7 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
             className={'nav-item ' + (entry.id === current.id ? 'current' : '')}
             aria-current={entry.id === current.id ? 'page' : undefined}>
             <entry.icon size={18} strokeWidth={1.8} />{entry.label}
+            {entry.premium && !plan.full && <LockKeyhole className="nav-plan-lock" size={13} aria-label="Paket penuh" />}
           </a>)}
         </div>)}
       </nav>
@@ -274,7 +374,7 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
         <button type="button" className="icon-button mobile-menu" aria-label="Buka menu" aria-expanded={mobileOpen} onClick={() => setMobileOpen(!mobileOpen)}><Menu size={21} /></button>
         <div className="breadcrumbs"><span>Ruang kerja</span><ChevronRight size={14} /><strong>{current.label}</strong></div>
         <div className="top-actions">
-          {isOwner && <button type="button" className="icon-button bell-button" aria-label={notices.data?.count ? 'Notifikasi, ' + notices.data.count + ' belum dibaca' : 'Notifikasi'} onClick={openNotices}>
+          {isOwner && !expired && <button type="button" className="icon-button bell-button" aria-label={notices.data?.count ? 'Notifikasi, ' + notices.data.count + ' belum dibaca' : 'Notifikasi'} onClick={openNotices}>
             <Bell size={19} strokeWidth={1.8} />{notices.data?.count > 0 && <i />}
           </button>}
           <div className="profile" ref={profile}>
@@ -285,15 +385,19 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme }) {
             </button>
             {profileOpen && <div className="profile-menu">
               <ThemeControl {...theme} />
+              {connectClerk && <button type="button" onClick={() => { setProfileOpen(false); connectClerk(); }}><Link2 size={16} />Hubungkan akun Clerk</button>}
               <button type="button" disabled={switching} onClick={() => accountAction(logout)}><LogOut size={16} />Keluar</button>
             </div>}
           </div>
         </div>
       </header>
-      <main id="main-content" className="main" tabIndex={-1} key={current.id + ':' + activeOutlet.id}>{content}</main>
+      <main id="main-content" className="main" tabIndex={-1} key={current.id + ':' + activeOutlet.id}>
+        {current.id !== 'langganan' && <PlanBanner plan={plan} owner={isOwner} upgrade={upgrade} />}
+        {content}
+      </main>
     </div>
-    {noticesOpen && isOwner && <NoticeDialog notices={notices} onClose={() => setNoticesOpen(false)} />}
-    {addingOutlet && <AddOutlet close={() => setAddingOutlet(false)} onCreated={next => {
+    {noticesOpen && isOwner && !expired && <NoticeDialog notices={notices} onClose={() => setNoticesOpen(false)} />}
+    {addingOutlet && plan.full && <AddOutlet close={() => setAddingOutlet(false)} onCreated={next => {
       updateSession(next);
       setAddingOutlet(false);
       selectOutlet(next.store.id, 'pengaturan');
@@ -347,7 +451,7 @@ function NoticeDialog({ notices, onClose }) {
   </Dialog>;
 }
 
-function LoginPage({ login, theme }) {
+function LoginPage({ login, theme, clerk }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   async function enter(action) {
@@ -367,7 +471,12 @@ function LoginPage({ login, theme }) {
     <section className="login-content">
       <div className="login-theme"><ThemeControl {...theme} /></div>
       <h2>Masuk ke Kelola</h2>
-      <p>Gunakan akun pemilik atau karyawan.</p>
+      <p>{clerk ? 'Uji coba gratis 5 hari. Paket penuh Rp100.000 per bulan.' : 'Gunakan akun pemilik atau karyawan.'}</p>
+      {clerk && <div className="clerk-actions">
+        <Button kind="primary" disabled={!clerk.isLoaded || busy} onClick={() => clerk.open('signup')}>Mulai uji coba gratis <ArrowRight size={16} /></Button>
+        <Button disabled={!clerk.isLoaded || busy} onClick={() => clerk.open('signin')}>Masuk dengan Clerk</Button>
+        <p>Masuk dengan nama pengguna Kelola</p>
+      </div>}
       <form className="form" onSubmit={event => {
         event.preventDefault();
         const fields = Object.fromEntries(new FormData(event.currentTarget));
@@ -382,4 +491,4 @@ function LoginPage({ login, theme }) {
   </main>;
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+createRoot(document.getElementById('root')).render(<Bootstrap />);

@@ -1,13 +1,13 @@
 import { lazy, Suspense, useId, useState } from 'react';
 import {
   ArrowDownToLine, ArrowRight, ArrowUpRight, Bell, CalendarDays,
-  Camera, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Coffee, Crosshair, ImagePlus,
+  Camera, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Coffee, Crosshair, ImagePlus, LockKeyhole,
   MapPin, Package, Pencil, Plus, QrCode, ReceiptText, Search, Store, Target, Trash2, UserRoundCheck, Users, Wallet,
 } from 'lucide-react';
 import {
-  Avatar, Badge, Button, Card, change, DateControl, dateLabel, Dialog, Empty, ErrorText,
+  Avatar, Badge, Button, Card, change, DateControl, dateLabel, Dialog, downloadApi, Empty, ErrorText,
   IconTile, locationStates, methodLabels, MetricValue, money, monthLabel, NoticeList, number, Pending, Receipt, ResourceState,
-  SaleTable, SectionHeading, shift, timeLabel, today, Trend, useOutletApi, useOutletId, useResource, WordTitle,
+  SaleTable, SectionHeading, shift, timeLabel, today, Trend, useApiImage, useOutletApi, useOutletId, useResource, WordTitle,
 } from './common.jsx';
 
 const OutletMap = lazy(() => import('./outlet-map.jsx'));
@@ -224,13 +224,13 @@ function MonthlyTarget({ initialMonth }) {
   </>;
 }
 
-export function OutletOverview({ onSelect, onAdd }) {
+export function OutletOverview({ onSelect, onAdd, full }) {
   const [day, setDay] = useState(today);
   const { data, error, reload } = useResource('/owner/outlets/summary?day=' + day, 12000);
   return <>
     <SectionHeading title="Semua outlet" description="Lihat penjualan dan kehadiran di setiap usaha.">
       <DateControl value={day} onChange={setDay} />
-      <Button kind="primary" icon={Plus} onClick={onAdd}>Tambah outlet</Button>
+      <Button kind={full ? 'primary' : 'secondary'} icon={full ? Plus : LockKeyhole} onClick={onAdd}>Tambah outlet</Button>
     </SectionHeading>
     {!data ? <ResourceState error={error} reload={reload} /> : <div className="outlet-grid">
       {data.rows.map((outlet, index) => <Card key={outlet.id} className="panel outlet-summary" index={index} lift>
@@ -252,7 +252,7 @@ export function OutletOverview({ onSelect, onAdd }) {
   </>;
 }
 
-export function SalesPage() {
+export function SalesPage({ full, upgrade, notify }) {
   const outletId = useOutletId();
   const [from, setFrom] = useState(() => shift(today(), -6));
   const [to, setTo] = useState(today);
@@ -264,13 +264,19 @@ export function SalesPage() {
   const { data, error, reload } = useResource('/owner/sales?' + query + '&page=' + page, 12000);
   return <>
     <SectionHeading title="Penjualan" description="Lihat riwayat transaksi, metode pembayaran, dan pendapatan usaha.">
-      <details className="export-picker">
+      {full ? <details className="export-picker">
         <summary className="button button-secondary"><ArrowDownToLine size={16} />Ekspor laporan<ChevronDown size={15} /></summary>
         <div className="export-options">
-          {[['csv', 'CSV'], ['pdf', 'PDF'], ['xlsx', 'Excel (.xlsx)']].map(([format, label]) => <a key={format}
-            href={'/api/owner/sales?' + query + '&outletId=' + outletId + '&format=' + format} download>{label}</a>)}
+          {[['csv', 'CSV'], ['pdf', 'PDF'], ['xlsx', 'Excel (.xlsx)']].map(([format, label]) => {
+            const path = '/owner/sales?' + query + '&outletId=' + outletId + '&format=' + format;
+            return <a key={format} href={'/api' + path} download onClick={event => {
+              event.preventDefault();
+              event.currentTarget.closest('details').open = false;
+              downloadApi(path, 'penjualan.' + format).catch(problem => notify(problem.message, 'error'));
+            }}>{label}</a>;
+          })}
         </div>
-      </details>
+      </details> : <Button icon={LockKeyhole} onClick={upgrade}>Ekspor laporan</Button>}
     </SectionHeading>
     <div className="metric-grid metric-grid-three">
       <Metric icon={Wallet} color="green" label="Pendapatan" value={data ? money(data.revenue) : '—'} note="Dari transaksi lunas" />
@@ -304,10 +310,11 @@ export function SalesPage() {
 
 function AttendanceDetail({ record, outlet, onClose }) {
   const [label, color] = locationStates[record.venueStatus];
-  const outletId = useOutletId();
+  const photo = useApiImage(record.hasPhoto ? '/attendance/' + record.id + '/photo' : null);
   return <Dialog title={record.name} description={(record.kind === 'in' ? 'Absen masuk' : 'Absen pulang') + ' · ' + dateLabel(record.timestamp, 'year')} onClose={onClose}>
     {record.hasPhoto
-      ? <img className="attendance-photo" src={'/api/attendance/' + record.id + '/photo?outletId=' + outletId} alt={'Selfie absensi ' + record.name} />
+      ? photo.src ? <img className="attendance-photo" src={photo.src} alt={'Selfie absensi ' + record.name} />
+        : photo.error ? <ErrorText text={photo.error} /> : <Pending label="Memuat selfie…" />
       : <div className="photo-placeholder"><Camera size={24} /><span>Selfie tidak tersedia untuk catatan ini</span></div>}
     <div className="receipt-meta">
       <div><span>Waktu tercatat</span><strong>{timeLabel(record.timestamp, true)} WIB</strong></div>
@@ -499,7 +506,12 @@ function SettingsForm({ defaults, updateSession, notify }) {
     setForm(prev => ({ ...prev, latitude: Number(latitude.toFixed(6)), longitude: Number(longitude.toFixed(6)), address }));
     setMatches(null);
   }
-  const labels = { sandbox: 'Midtrans sandbox', live: 'Midtrans aktif', off: 'Belum terhubung' };
+  const labels = { sandbox: 'Midtrans sandbox', live: 'Midtrans aktif', merchant: 'QR outlet aktif', locked: 'Paket penuh', off: 'Belum terhubung' };
+  const dynamicDetails = {
+    sandbox: 'Status diperbarui lewat Midtrans sandbox.', live: 'Status diperbarui saat Midtrans mengonfirmasi dana.',
+    merchant: 'Nominal terisi dari keranjang. Kasir mengonfirmasi dana masuk.',
+    locked: 'QRIS dinamis terbuka di paket penuh.', off: 'Simpan QRIS statis merchant untuk menyiapkan QRIS dinamis.',
+  };
   async function findAddress() {
     const query = addressQuery.trim();
     if (searching || query.length < 3) return;
@@ -609,7 +621,10 @@ function SettingsForm({ defaults, updateSession, notify }) {
         <label>Kode QRIS statis<textarea rows={3} maxLength={1000} value={form.staticQris} onChange={event => edit('staticQris', event.target.value)} placeholder="Tempel kode merchant atau baca dari gambar QR." /></label>
         <label className="button button-secondary upload-button"><ImagePlus size={16} />Baca gambar QR<input type="file" accept="image/png,image/jpeg,image/webp" onChange={readQr} /></label>
         <p className="field-note">Kasir mengonfirmasi QRIS statis setelah dana terlihat di aplikasi merchant.</p>
-        <div className="setting-status"><div><strong>QRIS dinamis</strong><p>Status pembayaran ditarik dari Midtrans.</p></div><Badge color={defaults.dynamic === 'off' ? 'neutral' : 'green'}>{labels[defaults.dynamic]}</Badge></div>
+        <div className="setting-status">
+          <div><strong>QRIS dinamis</strong><p>{dynamicDetails[defaults.dynamic]}</p></div>
+          <Badge color={['off', 'locked'].includes(defaults.dynamic) ? 'neutral' : 'green'}>{labels[defaults.dynamic]}</Badge>
+        </div>
       </div>
     </Card>
     <div className="settings-wide form-footer"><ErrorText text={error} /><Button kind="primary" type="submit" disabled={busy || locating}>{busy ? 'Menyimpan…' : 'Simpan pengaturan'}</Button></div>

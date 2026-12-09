@@ -1,5 +1,5 @@
 import { Pool, types } from '@neondatabase/serverless';
-import { commerceMigration, databaseSchema, initialRows, migrateFirstOutlet, outletIndexes, outletMigrationColumns, verifyMode } from './store.mjs';
+import { commerceMigration, databaseSchema, initialRows, migrateFirstOutlet, outletIndexes, outletMigrationColumns, subscriptionMigration, verifyMode } from './store.mjs';
 
 function sqliteConnection(raw) {
   return {
@@ -110,6 +110,9 @@ export async function openPostgres(connectionString, options) {
       }
       if (!await tx.get('SELECT version FROM schema_migrations WHERE version = 2')) {
         await tx.run(commerceMigration(true));
+      }
+      if (!await tx.get('SELECT version FROM schema_migrations WHERE version = 3')) {
+        await tx.run(subscriptionMigration(true));
       }
     });
     return db;

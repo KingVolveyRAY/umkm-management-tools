@@ -1,7 +1,7 @@
 import { promotionFields, publicPromotion } from './commerce.mjs';
 import { fail, recordId, reportRange } from './request.mjs';
 
-export function registerBusinessRoutes(app, db, owner) {
+export function registerBusinessRoutes(app, db, owner, premiumOwner) {
   app.get('/api/owner/profit', owner, async (req, res) => {
     const { from, to } = reportRange(req.query);
     const rows = await db.all(`
@@ -24,7 +24,7 @@ export function registerBusinessRoutes(app, db, owner) {
     res.json({ from, to, total: view(totals), rows: rows.map(view) });
   });
 
-  app.get('/api/owner/customers', owner, async (req, res) => {
+  app.get('/api/owner/customers', premiumOwner, async (req, res) => {
     const query = req.query.q;
     if (query != null && (typeof query !== 'string' || query.length > 70)) fail(400, 'Kata pencarian pelanggan belum valid.');
     const input = query?.trim() ?? '';
@@ -51,13 +51,13 @@ export function registerBusinessRoutes(app, db, owner) {
     res.json({ rows, total, page, size });
   });
 
-  app.get('/api/owner/promotions', owner, async (req, res) => {
+  app.get('/api/owner/promotions', premiumOwner, async (req, res) => {
     const now = new Date().toISOString();
     const rows = await db.all('SELECT * FROM promotions WHERE outlet_id=? ORDER BY starts_at DESC,id DESC', [req.outlet.id]);
     res.json({ rows: rows.map(row => publicPromotion(row, now)) });
   });
 
-  app.post('/api/owner/promotions', owner, async (req, res) => {
+  app.post('/api/owner/promotions', premiumOwner, async (req, res) => {
     const row = await db.get(`
       INSERT INTO promotions (outlet_id,name,discount_type,value,starts_at,ends_at,active)
       VALUES (?,?,?,?,?,?,?) RETURNING *
@@ -65,7 +65,7 @@ export function registerBusinessRoutes(app, db, owner) {
     res.status(201).json(publicPromotion(row, new Date().toISOString()));
   });
 
-  app.put('/api/owner/promotions/:id', owner, async (req, res) => {
+  app.put('/api/owner/promotions/:id', premiumOwner, async (req, res) => {
     const row = await db.get(`
       UPDATE promotions SET name=?,discount_type=?,value=?,starts_at=?,ends_at=?,active=?
       WHERE id=? AND outlet_id=? RETURNING *

@@ -4,11 +4,12 @@ import jpeg from 'jpeg-js';
 import QRCode from 'qrcode';
 import { hashPassword, localDay, matchesPassword, monthRange, shiftDay, venueLocation } from './store.mjs';
 import { useDatabase } from './database.mjs';
-import { GatewayError, validStaticQris } from './qris.mjs';
+import { dynamicQris, GatewayError, validStaticQris } from './qris.mjs';
 import { searchAddress } from './address-search.mjs';
 import { registerBusinessRoutes } from './business-routes.mjs';
 import { checkoutItems, customerFields, priceOrder, rememberCustomer } from './commerce.mjs';
 import { RequestError, coordinate, dayParam, fail, recordId, reportRange, requiredText } from './request.mjs';
+import { planView, registerBillingRoutes, requireFullPlan, trialEnd } from './billing.mjs';
 
 const tokenHash = value => createHash('sha256').update(value).digest('hex');
 const rupiah = value => 'Rp' + value.toLocaleString('id-ID');
@@ -46,13 +47,21 @@ function matchesChallenge(proof, challenge, now) {
   return true;
 }
 
-export function createApp(database, { gateway = null, secureCookie = false, trustProxy = false, addressLookup = searchAddress } = {}) {
+export function createApp(database, {
+  gateway = null, secureCookie = false, trustProxy = false, addressLookup = searchAddress,
+  clerk = null, subscriptionQris, billingAdminUsername,
+} = {}) {
   const app = express();
   const db = useDatabase(database);
   app.disable('x-powered-by');
   if (trustProxy) app.set('trust proxy', 1);
 
   const store = (id, connection = db) => connection.get('SELECT * FROM outlets WHERE id = ?', [id]);
+  const workspaceFor = user => db.get('SELECT w.* FROM outlets o JOIN workspaces w ON w.id=o.workspace_id WHERE o.id=?', [user.outlet_id]);
+  const workspaceOutlets = id => db.all('SELECT id,name,outlet,radius,latitude,longitude FROM outlets WHERE workspace_id=? ORDER BY id', [id]);
+  const billingReviewer = (user, workspace) => Boolean(workspace.legacy && user.role === 'owner'
+    && billingAdminUsername && user.username.toLowerCase() === billingAdminUsername.toLowerCase());
+  const publicAuth = clerk ? { clerkPublishableKey: clerk.publishableKey } : {};
   const saleJoin = `
     SELECT s.*,u.name AS employee,o.name AS store_name,o.outlet AS outlet_name
     FROM sales s JOIN users u ON u.id = s.employee_id JOIN outlets o ON o.id = s.outlet_id
@@ -70,13 +79,28 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
     return token && tokenHash(token);
   }
 
-  function activeSession(req) {
+  function cookieSession(req) {
     const hash = sessionHash(req);
     if (!hash) return null;
     return db.get(`
       SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1
     `, [hash, new Date().toISOString()]);
+  }
+
+  const findClerkUser = (id, connection = db) => connection.get('SELECT * FROM users WHERE clerk_user_id=? AND active=1', [id]);
+
+  async function clerkIdentity(req) {
+    if (!clerk) fail(503, 'Clerk belum terhubung ke Kelola.');
+    const identity = await clerk.authenticate(req);
+    if (!identity) fail(401, 'Sesi Clerk tidak valid. Silakan masuk kembali.');
+    return identity;
+  }
+
+  async function activeSession(req) {
+    if (!req.get('authorization')) return cookieSession(req);
+    const identity = await clerkIdentity(req);
+    return findClerkUser(identity.id);
   }
 
   async function startSession(req, res, user) {
@@ -92,20 +116,23 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
   }
 
   async function sessionInfo(user, outletId = user?.outlet_id) {
-    if (!user) return { user: null };
-    const [settings, outlets] = await Promise.all([
-      store(outletId),
-      user.role === 'owner' ? db.all('SELECT id,name,outlet,radius,latitude,longitude FROM outlets ORDER BY id') : null,
-    ]);
+    if (!user) return { user: null, ...publicAuth };
+    const [settings, workspace] = await Promise.all([store(outletId), workspaceFor(user)]);
+    if (!settings || !workspace || settings.workspace_id !== workspace.id) fail(404, 'Outlet tidak ditemukan.');
+    const outlets = user.role === 'owner' ? await workspaceOutlets(workspace.id) : [settings];
+    const plan = planView(workspace);
+    const outletGateway = workspace.legacy ? gateway : null;
     return {
-      user: safeUser(user),
+      ...publicAuth, user: safeUser(user), plan,
+      clerkLinked: Boolean(user.clerk_user_id), billingReviewer: billingReviewer(user, workspace),
       store: publicOutlet(settings),
-      outlets: outlets ? outlets.map(publicOutlet) : [publicOutlet(settings)],
-      payments: { static: !!settings.static_qris, dynamic: !!gateway, sandbox: !!gateway && !gateway.production },
+      outlets: outlets.map(publicOutlet),
+      payments: { static: !!settings.static_qris, dynamic: plan.full && !!(outletGateway || settings.static_qris),
+        sandbox: !!outletGateway && !outletGateway.production },
     };
   }
 
-  function auth(role) {
+  function auth(role, { allowExpired = false, premium = false } = {}) {
     return async (req, res, next) => {
       req.user = await activeSession(req);
       if (!req.user) return next(new RequestError(401, 'Silakan masuk kembali.'));
@@ -113,8 +140,13 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
       const outletId = req.user.role === 'owner'
         ? recordId(req.get('x-kelola-outlet') ?? req.query.outletId ?? req.user.outlet_id)
         : req.user.outlet_id;
-      req.outlet = await store(outletId);
-      if (!req.outlet) fail(404, 'Outlet tidak ditemukan.');
+      const [outlet, workspace] = await Promise.all([store(outletId), workspaceFor(req.user)]);
+      if (!outlet || !workspace || outlet.workspace_id !== workspace.id) fail(404, 'Outlet tidak ditemukan.');
+      req.outlet = outlet;
+      req.workspace = workspace;
+      req.plan = planView(workspace);
+      if (!allowExpired && req.plan.state === 'expired') fail(402, 'Akses ruang kerja berakhir. Perpanjang langganan Kelola.', 'PLAN_EXPIRED');
+      if (premium) requireFullPlan(req.plan);
       return next();
     };
   }
@@ -135,6 +167,48 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
   }, express.json({ limit: '1550kb' }));
 
   app.get('/api/session', async (req, res) => res.json(await sessionInfo(await activeSession(req))));
+
+  app.post('/api/auth/clerk', async (req, res) => {
+    const identity = await clerkIdentity(req);
+    const existing = await findClerkUser(identity.id);
+    if (existing) return res.json(await sessionInfo(existing));
+    const name = req.body?.name ? requiredText(req.body.name, 70, 'Nama pemilik') : 'Pemilik';
+    const user = await db.transaction(async tx => {
+      const current = await findClerkUser(identity.id, tx);
+      if (current) return current;
+      const workspace = await tx.get('INSERT INTO workspaces (trial_until) VALUES (?) RETURNING id', [trialEnd()]);
+      const outlet = await tx.get('INSERT INTO outlets (workspace_id,name,outlet) VALUES (?,?,?) RETURNING id',
+        [workspace.id, 'Usaha saya', 'Outlet utama']);
+      const created = await tx.get(`
+        INSERT INTO users (name,username,password_hash,role,outlet_id,clerk_user_id)
+        VALUES (?,?,?,'owner',?,?) ON CONFLICT DO NOTHING RETURNING *
+      `, [name, 'clerk.' + randomBytes(16).toString('hex'), dummyHash, outlet.id, identity.id]);
+      if (created) return created;
+      await tx.run('DELETE FROM outlets WHERE id=?', [outlet.id]);
+      await tx.run('DELETE FROM workspaces WHERE id=?', [workspace.id]);
+      return findClerkUser(identity.id, tx);
+    });
+    if (!user) fail(409, 'Akun Clerk tidak dapat membuka ruang kerja ini.');
+    res.json(await sessionInfo(user));
+  });
+
+  app.post('/api/auth/clerk/link', async (req, res) => {
+    const [identity, localUser] = await Promise.all([clerkIdentity(req), cookieSession(req)]);
+    if (!localUser || localUser.role !== 'owner') fail(403, 'Masuk sebagai pemilik dengan akun Kelola untuk menghubungkan Clerk.');
+    let linked;
+    try {
+      linked = await db.get(`
+        UPDATE users SET clerk_user_id=? WHERE id=? AND (clerk_user_id IS NULL OR clerk_user_id=?) RETURNING *
+      `, [identity.id, localUser.id, identity.id]);
+    } catch (error) {
+      if (error.code === '23505' || error.errcode === 2067) fail(409, 'Akun Clerk ini sudah terhubung ke ruang kerja lain.');
+      throw error;
+    }
+    if (!linked) fail(409, 'Akun Kelola ini sudah terhubung ke akun Clerk lain.');
+    await db.run('DELETE FROM sessions WHERE token_hash=?', [sessionHash(req)]);
+    setCookie(req, res, '', 0);
+    res.json(await sessionInfo(linked));
+  });
 
   // Compare against a real hash even when the username is unknown.
   const dummyHash = hashPassword(randomBytes(24).toString('hex'));
@@ -193,12 +267,20 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
 
   const owner = auth('owner');
   const employee = auth('employee');
-  registerBusinessRoutes(app, db, owner);
+  const premiumOwner = auth('owner', { premium: true });
+  const billingOwner = auth('owner', { allowExpired: true });
+  const reviewer = [billingOwner, (req, res, next) => {
+    if (!billingReviewer(req.user, req.workspace)) fail(403, 'Akses verifikasi pembayaran diperlukan.');
+    next();
+  }];
+  registerBusinessRoutes(app, db, owner, premiumOwner);
+  registerBillingRoutes(app, db, { owner: billingOwner, reviewer, staticQris: subscriptionQris });
 
-  app.post('/api/owner/outlets', owner, async (req, res) => {
+  app.post('/api/owner/outlets', premiumOwner, async (req, res) => {
     const name = requiredText(req.body?.name, 70, 'Nama usaha');
     const outlet = requiredText(req.body?.outlet, 70, 'Nama outlet');
-    const { id } = await db.get('INSERT INTO outlets (name,outlet) VALUES (?,?) RETURNING id', [name, outlet]);
+    const { id } = await db.get('INSERT INTO outlets (workspace_id,name,outlet) VALUES (?,?,?) RETURNING id',
+      [req.workspace.id, name, outlet]);
     res.status(201).json(await sessionInfo(req.user, id));
   });
 
@@ -206,15 +288,18 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
     const day = dayParam(req.query.day, localDay());
     const month = day.slice(0, 7);
     const [first, next] = monthRange(month);
+    const scope = req.workspace.id;
     const [outlets, sales, attendance, targets] = await Promise.all([
-      db.all('SELECT id,name,outlet,radius,latitude,longitude FROM outlets ORDER BY id'),
+      workspaceOutlets(scope),
       db.all(`
         SELECT outlet_id, COALESCE(SUM(CASE WHEN paid_day = ? THEN amount END),0) AS today,
           COUNT(CASE WHEN paid_day = ? THEN 1 END) AS transactions, SUM(amount) AS revenue
-        FROM sales WHERE status = 'paid' AND paid_day >= ? AND paid_day < ? GROUP BY outlet_id
-      `, [day, day, first, next]),
-      db.all("SELECT outlet_id, COUNT(*) AS present FROM attendance WHERE kind = 'in' AND day = ? GROUP BY outlet_id", [day]),
-      db.all('SELECT outlet_id, amount FROM revenue_targets WHERE month = ?', [month]),
+        FROM sales WHERE status = 'paid' AND paid_day >= ? AND paid_day < ?
+        AND outlet_id IN (SELECT id FROM outlets WHERE workspace_id=?) GROUP BY outlet_id
+      `, [day, day, first, next, scope]),
+      db.all(`SELECT outlet_id, COUNT(*) AS present FROM attendance WHERE kind = 'in' AND day = ?
+        AND outlet_id IN (SELECT id FROM outlets WHERE workspace_id=?) GROUP BY outlet_id`, [day, scope]),
+      db.all('SELECT outlet_id, amount FROM revenue_targets WHERE month=? AND outlet_id IN (SELECT id FROM outlets WHERE workspace_id=?)', [month, scope]),
     ]);
     const indexByOutlet = rows => new Map(rows.map(row => [row.outlet_id, row]));
     const salesByOutlet = indexByOutlet(sales);
@@ -299,6 +384,7 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
     if (['pending', 'paid', 'failed'].includes(status)) { where += ' AND status = ?'; args.push(status); }
     const order = ' ORDER BY COALESCE(paid_at,created_at) DESC, s.id DESC';
     if (['csv', 'pdf', 'xlsx'].includes(req.query.format)) {
+      requireFullPlan(req.plan);
       const rows = await db.all(`
         SELECT s.id,u.name AS employee,s.method,s.status,s.amount,s.created_at,s.paid_at
         FROM sales s JOIN users u ON u.id = s.employee_id
@@ -512,9 +598,11 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
 
   app.get('/api/owner/settings', owner, async (req, res) => {
     const settings = req.outlet;
+    const outletGateway = req.workspace.legacy ? gateway : null;
     res.json({
       name: settings.name, outlet: settings.outlet, latitude: settings.latitude, longitude: settings.longitude, address: settings.address,
-      radius: settings.radius, staticQris: settings.static_qris ?? '', dynamic: gateway?.production ? 'live' : gateway ? 'sandbox' : 'off',
+      radius: settings.radius, staticQris: settings.static_qris ?? '',
+      dynamic: !req.plan.full ? 'locked' : outletGateway?.production ? 'live' : outletGateway ? 'sandbox' : settings.static_qris ? 'merchant' : 'off',
     });
   });
 
@@ -619,6 +707,7 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
     if (!methods.includes(method) || typeof requestId !== 'string' || !/^[a-z0-9-]{16,64}$/i.test(requestId)) {
       fail(400, 'Pilih metode pembayaran yang valid.');
     }
+    if (method === 'qris_dynamic') requireFullPlan(req.plan);
     const order = checkoutItems(req.body.items);
     const customer = customerFields(req.body.customer);
     async function repeatCheckout(tx, saved) {
@@ -642,14 +731,16 @@ export function createApp(database, { gateway = null, secureCookie = false, trus
       }
       if (!amount && method !== 'cash') fail(400, 'Catat transaksi gratis tanpa QRIS.');
       const settings = await store(req.outlet.id, tx);
+      const outletGateway = req.workspace.legacy ? gateway : null;
+      const localDynamic = method === 'qris_dynamic' && !outletGateway ? dynamicQris(settings.static_qris, amount) : null;
       if (method === 'qris_static' && !settings.static_qris) fail(409, 'QRIS statis belum diatur oleh pemilik.');
-      if (method === 'qris_dynamic' && !gateway) fail(409, 'Payment gateway QRIS dinamis belum diatur.');
+      if (method === 'qris_dynamic' && !outletGateway && !localDynamic) fail(409, 'QRIS dinamis belum diatur untuk outlet ini.');
       if (method === 'cash' && (!Number.isSafeInteger(cashReceived) || cashReceived < amount || cashReceived > 1000000000)) {
         fail(400, 'Uang diterima harus mencukupi total transaksi.');
       }
       const id = 'KL-' + randomBytes(6).toString('hex').toUpperCase();
-      const provider = method === 'cash' ? 'cashier' : method === 'qris_static' ? 'merchant' : 'midtrans';
-      const qr = method === 'qris_static' ? settings.static_qris : null;
+      const provider = method === 'cash' ? 'cashier' : method === 'qris_static' || localDynamic ? 'merchant' : 'midtrans';
+      const qr = method === 'qris_static' ? settings.static_qris : localDynamic;
       const contact = await rememberCustomer(tx, req.outlet.id, customer, timestamp, id);
       const created = await tx.get(`
         INSERT INTO sales (id,request_id,employee_id,outlet_id,method,status,provider,items,amount,cash_received,qr_value,created_at,

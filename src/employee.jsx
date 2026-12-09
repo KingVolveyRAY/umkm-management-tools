@@ -258,7 +258,9 @@ function PaymentDialog({ session, draft, onCreated, close, notify }) {
         <Badge color={session.payments.sandbox && sale.provider !== 'merchant' ? 'purple' : 'amber'}>
           {session.payments.sandbox && sale.provider !== 'merchant' ? 'Sandbox' : 'Menunggu pembayaran'}
         </Badge>
-        <p>{sale.provider === 'merchant' ? 'Minta pelanggan memasukkan nominal di aplikasi pembayaran. Pastikan dana sesuai sebelum mengonfirmasi.'
+        <p>{sale.provider === 'merchant' ? sale.method === 'qris_dynamic'
+          ? 'Nominal terisi otomatis. Cocokkan dana di aplikasi merchant sebelum mengonfirmasi.'
+          : 'Minta pelanggan memasukkan nominal di aplikasi pembayaran. Pastikan dana sesuai sebelum mengonfirmasi.'
           : session.payments.sandbox ? 'Uji transaksi dengan fasilitas sandbox Midtrans.'
           : 'Minta pelanggan memindai. Status diperbarui setelah Midtrans mengonfirmasi pembayaran.'}</p>
       </div>
@@ -287,7 +289,8 @@ function PaymentDialog({ session, draft, onCreated, close, notify }) {
         {methods.map(option => <button type="button" key={option.key} disabled={!option.enabled || busy}
           aria-pressed={method === option.key} className={'payment-option ' + (method === option.key ? 'selected' : '')}
           onClick={() => { setMethod(option.key); setError(''); }}>
-          <option.icon size={19} /><strong>{methodLabels[option.key]}</strong><small>{option.enabled ? option.copy : 'Belum diatur'}</small>
+          <option.icon size={19} /><strong>{methodLabels[option.key]}</strong><small>{option.enabled ? option.copy
+            : option.key === 'qris_dynamic' && !session.plan.full ? 'Paket penuh' : 'Belum diatur'}</small>
         </button>)}
       </div>}
       {quote && !isFree && method === 'cash' && <>

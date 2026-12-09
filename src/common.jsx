@@ -58,26 +58,74 @@ export function useOutletApi() {
   return useCallback((url, options) => api(url, { ...options, outletId }), [outletId]);
 }
 
-export async function api(url, { method = 'GET', body, signal, outletId } = {}) {
+let accessToken;
+
+export function registerAccessToken(provider) {
+  accessToken = provider;
+  return () => { if (accessToken === provider) accessToken = undefined; };
+}
+
+async function apiRequest(url, { method = 'GET', body, signal, outletId, token } = {}) {
+  const bearer = token === undefined ? await accessToken?.() : token;
   const response = await fetch('/api' + url, {
     method, signal,
     headers: {
+      ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...(outletId == null ? {} : { 'X-Kelola-Outlet': String(outletId) }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  if (response.ok) return response;
+  const data = response.headers.get('content-type')?.includes('application/json') ? await response.json() : {};
+  if (response.status === 401 && url !== '/login' && !url.startsWith('/auth/')) {
+    window.dispatchEvent(new Event('kelola:expired'));
+  }
+  if (data.code === 'PLAN_EXPIRED') window.dispatchEvent(new Event('kelola:plan-expired'));
+  throw Object.assign(new Error(data.error || 'API Kelola belum dapat diakses (HTTP ' + response.status + ').'), { code: data.code });
+}
+
+export async function api(url, options) {
+  const response = await apiRequest(url, options);
   if (!response.headers.get('content-type')?.includes('application/json')) {
     throw new Error('API Kelola belum dapat diakses (HTTP ' + response.status + ').');
   }
-  const data = await response.json();
-  if (!response.ok) {
-    if (response.status === 401 && url !== '/login') {
-      window.dispatchEvent(new Event('kelola:expired'));
-    }
-    throw Object.assign(new Error(data.error || 'Permintaan tidak berhasil.'), { code: data.code });
-  }
-  return data;
+  return response.json();
+}
+
+export async function downloadApi(url, fallback) {
+  const response = await apiRequest(url);
+  const file = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = file;
+  link.download = response.headers.get('content-disposition')?.match(/\bfilename="?([^";]+)"?/i)?.[1] ?? fallback;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(file), 1500);
+}
+
+export function useApiImage(url) {
+  const outletId = useOutletId();
+  const key = (outletId ?? '') + ':' + url;
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!url) return undefined;
+    const controller = new AbortController();
+    let src;
+    apiRequest(url, { outletId, signal: controller.signal }).then(response => response.blob()).then(blob => {
+      if (controller.signal.aborted) return;
+      src = URL.createObjectURL(blob);
+      setResult({ key, src });
+    }).catch(error => {
+      if (!controller.signal.aborted) setResult({ key, error: error.message });
+    });
+    return () => {
+      controller.abort();
+      if (src) URL.revokeObjectURL(src);
+    };
+  }, [url, outletId, key]);
+  return result?.key === key ? result : {};
 }
 
 export function useResource(url, interval = 0, outletOverride) {
@@ -369,9 +417,10 @@ export function useToast() {
   const [toast, setToast] = useState(null);
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
-  return [toast, (text, type) => {
+  const notify = useCallback((text, type) => {
     clearTimeout(timer.current);
     setToast({ text, type });
     timer.current = setTimeout(() => setToast(null), 4200);
-  }];
+  }, []);
+  return [toast, notify];
 }

@@ -89,29 +89,57 @@ export function midtransGateway(key, production, request = fetch) {
   };
 }
 
-export function validStaticQris(value) {
-  if (typeof value !== 'string' || value.length > 1000 || !/^[\x20-\x7e]+$/.test(value)) return false;
-  if (!value.startsWith('000201') || !/6304[0-9A-F]{4}$/i.test(value)) return false;
+function qrisFields(value) {
   const fields = new Map();
   for (let index = 0; index < value.length;) {
     const id = value.slice(index, index + 2);
     const size = value.slice(index + 2, index + 4);
-    if (!/^\d{2}$/.test(id) || !/^\d{2}$/.test(size) || fields.has(id)) return false;
+    if (!/^\d{2}$/.test(id) || !/^\d{2}$/.test(size) || fields.has(id)) return null;
     const end = index + 4 + Number(size);
-    if (end > value.length) return false;
+    if (end > value.length) return null;
     fields.set(id, value.slice(index + 4, end));
     index = end;
   }
-  if ((fields.has('01') && fields.get('01') !== '11') || fields.get('53') !== '360' || fields.get('58') !== 'ID'
-      || ![...fields.keys()].some(id => Number(id) >= 26 && Number(id) <= 51)
-      || fields.has('54')) return false;
+  return fields;
+}
 
+function qrisChecksum(value) {
   let crc = 0xffff;
-  for (const character of value.slice(0, -4)) {
+  for (const character of value) {
     crc ^= character.charCodeAt(0) << 8;
     for (let bit = 0; bit < 8; bit += 1) {
       crc = ((crc << 1) ^ (crc & 0x8000 ? 0x1021 : 0)) & 0xffff;
     }
   }
-  return crc.toString(16).padStart(4, '0').toUpperCase() === value.slice(-4).toUpperCase();
+  return crc.toString(16).padStart(4, '0').toUpperCase();
+}
+
+export function validStaticQris(value) {
+  if (typeof value !== 'string' || value.length > 1000 || !/^[\x20-\x7e]+$/.test(value)) return false;
+  if (!value.startsWith('000201') || !/6304[0-9A-F]{4}$/i.test(value)) return false;
+  const fields = qrisFields(value);
+  if (!fields || fields.get('63') !== value.slice(-4)
+      || (fields.has('01') && fields.get('01') !== '11') || fields.get('53') !== '360' || fields.get('58') !== 'ID'
+      || ![...fields.keys()].some(id => Number(id) >= 26 && Number(id) <= 51) || fields.has('54')) return false;
+  return qrisChecksum(value.slice(0, -4)) === value.slice(-4).toUpperCase();
+}
+
+export function qrisMerchant(value) {
+  return value ? qrisFields(value)?.get('59') ?? '' : '';
+}
+
+// Static-to-dynamic TLV conversion adapted from verssache/qris-dinamis (MIT).
+export function dynamicQris(value, amount) {
+  if (!validStaticQris(value) || !Number.isSafeInteger(amount) || amount < 1 || amount > 100000000) return null;
+  const fields = qrisFields(value);
+  const field = (tag, data) => tag + String(data.length).padStart(2, '0') + data;
+  let result = '';
+  for (const [tag, data] of fields) {
+    if (['01', '55', '56', '57', '63'].includes(tag)) continue;
+    if (tag === '58') result += field('54', String(amount));
+    result += field(tag, data);
+    if (tag === '00') result += field('01', '12');
+  }
+  const withoutChecksum = result + '6304';
+  return withoutChecksum + qrisChecksum(withoutChecksum);
 }
