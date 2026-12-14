@@ -6,13 +6,14 @@ import {
 } from 'lucide-react';
 import {
   api, Badge, Button, Card, dateLabel, Dialog, Empty, ErrorText, IconTile, locationStates, methodLabels,
-  money, Pending, PriceBreakdown, Receipt, ResourceState, saleStates, SectionHeading, TimeChip,
+  money, number, Pending, PriceBreakdown, Receipt, ResourceState, saleStates, SectionHeading, TimeChip,
   timeLabel, today, useResource, WordTitle,
 } from './common.jsx';
 import { livenessLabels } from './liveness.js';
 import { useFaceVerification } from './use-face-verification.js';
 import { drawCameraFrame } from './camera-frame.js';
 import { directAttendanceAction, resolveTodayAttendance } from './attendance-state.js';
+import { CashShiftPanel } from './cash-shifts.jsx';
 
 const productIcon = category => /makanan|roti|snack/i.test(category) ? [Croissant, 'amber']
   : /^(non|minum)/i.test(category) ? [CupSoda, 'purple'] : [Coffee, 'green'];
@@ -54,6 +55,8 @@ function DirectAttendanceButton({ attendance, venueConfigured }) {
 export function PointOfSale({ session, notify }) {
   const { data, error, reload } = useResource('/products', 18000);
   const history = useResource('/sales');
+  const shifts = useResource('/cash-shifts', 12000);
+  const activeShift = shifts.data?.rows.find(shift => shift.closedAt === null);
   const attendance = useTodayAttendance(notify);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
@@ -69,19 +72,28 @@ export function PointOfSale({ session, notify }) {
   const cartItems = products.filter(product => cart[product.id]).map(product => ({ ...product, quantity: cart[product.id] }));
   const amount = cartItems.reduce((sum, product) => sum + product.price * product.quantity, 0);
   const count = cartItems.reduce((sum, product) => sum + product.quantity, 0);
-  const adjust = (id, amount) => setCart(current => {
+  const unavailable = cartItems.some(product => product.stockAvailable != null && product.quantity > product.stockAvailable);
+  const adjust = (product, change) => setCart(current => {
+    const id = product.id;
+    const quantity = (current[id] ?? 0) + change;
+    if (change > 0 && quantity > Math.min(99, product.stockAvailable ?? 99)) return current;
     const next = { ...current };
-    const quantity = (next[id] ?? 0) + amount;
     if (quantity < 1) delete next[id];
-    else next[id] = Math.min(99, quantity);
+    else next[id] = quantity;
     return next;
   });
+  function refreshSales() {
+    reload();
+    history.reload();
+    shifts.reload();
+  }
   return <>
     <SectionHeading title="Kasir" description="Pilih produk, buat transaksi, dan terima pembayaran di outlet.">
       <Button icon={History} onClick={() => { history.reload(); setShowHistory(true); }}>Riwayat kasir</Button>
       <DirectAttendanceButton attendance={attendance} venueConfigured={session.store.venueConfigured} />
       {!!count && <Button className="cart-jump" icon={ShoppingBag} onClick={() => cartRef.current?.focus()}>Keranjang ({count})</Button>}
     </SectionHeading>
+    <CashShiftPanel shifts={shifts} active={activeShift} notify={notify} />
     <div className="pos-layout">
       <section className="pos-catalog">
         <div className="search-field">
@@ -95,9 +107,13 @@ export function PointOfSale({ session, notify }) {
         {!data ? <ResourceState error={error} reload={reload} /> : visible.length ? <div className="product-grid">
           {visible.map((product, index) => {
             const [Icon, color] = productIcon(product.category);
-            return <Card as="button" type="button" lift index={index} className="product-card" key={product.id} aria-label={'Tambah ' + product.name} onClick={() => adjust(product.id, 1)}>
+            const soldOut = product.stockAvailable === 0;
+            return <Card as="button" type="button" lift={!soldOut} index={index} className="product-card" key={product.id}
+              aria-label={soldOut ? product.name + ' habis' : 'Tambah ' + product.name} disabled={soldOut} onClick={() => adjust(product, 1)}>
               <div className={'product-art tint-' + color}><Icon aria-hidden="true" strokeWidth={1.5} size={30} /><span className="product-plus"><Plus size={16} /></span></div>
-              <div className="product-copy"><span>{product.category}</span><strong>{product.name}</strong><b>{money(product.price)}</b></div>
+              <div className="product-copy"><span>{product.category}</span><strong>{product.name}</strong><b>{money(product.price)}</b>
+                {product.stockAvailable != null && <span>{soldOut ? 'Stok habis' : number(product.stockAvailable) + ' unit tersedia'}</span>}
+              </div>
             </Card>;
           })}
         </div> : <Card><Empty icon={Search} title="Produk tidak ditemukan">Coba kata kunci atau kategori yang lain.</Empty></Card>}
@@ -110,18 +126,21 @@ export function PointOfSale({ session, notify }) {
         {cartItems.length ? <div className="cart-items">{cartItems.map(product => <div className="cart-row" key={product.id}>
           <div><strong>{product.name}</strong><span>{money(product.price)}</span></div>
           <div className="stepper">
-            <button type="button" aria-label={'Kurangi ' + product.name} onClick={() => adjust(product.id, -1)}><Minus size={14} /></button>
+            <button type="button" aria-label={'Kurangi ' + product.name} onClick={() => adjust(product, -1)}><Minus size={14} /></button>
             <span>{product.quantity}</span>
-            <button type="button" aria-label={'Tambah lagi ' + product.name} disabled={product.quantity >= 99} onClick={() => adjust(product.id, 1)}><Plus size={14} /></button>
+            <button type="button" aria-label={'Tambah lagi ' + product.name}
+              disabled={product.quantity >= Math.min(99, product.stockAvailable ?? 99)} onClick={() => adjust(product, 1)}><Plus size={14} /></button>
           </div>
         </div>)}</div> : <Empty icon={ShoppingBag} title="Keranjang masih kosong">Pilih produk untuk memulai transaksi.</Empty>}
         <div className="cart-footer">
           <div><span>Subtotal</span><strong>{money(amount)}</strong></div>
-          <Button kind="primary" disabled={!count} onClick={() => setPayment({ items: cartItems })}>Lanjut bayar <ArrowRight size={17} /></Button>
+          {unavailable && <ErrorText text="Stok berubah. Sesuaikan jumlah di keranjang." />}
+          <Button kind="primary" disabled={!count || !activeShift || unavailable}
+            onClick={() => setPayment({ items: cartItems, shiftId: activeShift.id })}>Lanjut bayar <ArrowRight size={17} /></Button>
         </div>
       </Card>
     </div>
-    {showHistory && <Dialog title="Riwayat kasir" description="Transaksi terakhir dari akun Anda." onClose={() => setShowHistory(false)}>
+    {showHistory && <Dialog title="Riwayat kasir" description="Pembayaran yang menunggu dan transaksi terakhir dari akun Anda." onClose={() => setShowHistory(false)}>
       {!history.data ? <ResourceState error={history.error} reload={history.reload} /> : !history.data.rows.length
         ? <Empty icon={ReceiptText} title="Belum ada transaksi" /> : <div className="history-list">
           {history.data.rows.map(sale => {
@@ -139,8 +158,8 @@ export function PointOfSale({ session, notify }) {
         </div>}
     </Dialog>}
     {payment && <PaymentDialog session={session} draft={payment}
-      close={() => { setPayment(null); history.reload(); }} notify={notify}
-      onCreated={() => { setCart({}); history.reload(); }} />}
+      close={() => { setPayment(null); refreshSales(); }} notify={notify}
+      onCreated={() => { setCart({}); refreshSales(); }} />}
     {receipt && <Receipt sale={receipt} onClose={() => setReceipt(null)} />}
     {attendance.dialog && <CaptureAttendance kind={attendance.dialog} session={session} close={() => attendance.setDialog(null)} complete={attendance.complete} />}
   </>;
@@ -157,6 +176,7 @@ function PaymentDialog({ session, draft, onCreated, close, notify }) {
   const [quoteRevision, setQuoteRevision] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [canceling, setCanceling] = useState(false);
   const [qrVersion, setQrVersion] = useState(0);
   const [imageError, setImageError] = useState(false);
   const request = useRef(null);
@@ -231,7 +251,7 @@ function PaymentDialog({ session, draft, onCreated, close, notify }) {
     event.preventDefault();
     if (!quote || !customerName.trim()) return;
     const body = {
-      method: isFree ? 'cash' : method, items: draft.items.map(({ id, quantity }) => ({ id, quantity })),
+      method: isFree ? 'cash' : method, shiftId: draft.shiftId, items: draft.items.map(({ id, quantity }) => ({ id, quantity })),
       cashReceived: isFree ? 0 : method === 'cash' ? Number(cash) : undefined,
       customer: { name: customerName, phone: customerPhone }, quote: quote.quote,
     };
@@ -244,8 +264,20 @@ function PaymentDialog({ session, draft, onCreated, close, notify }) {
 
   if (sale?.status === 'paid') return <Receipt sale={sale} onClose={close} />;
   if (sale?.status === 'failed') return <Dialog title="Pembayaran berakhir" description={sale.id} onClose={close}>
-    <ErrorText text="Payment gateway melaporkan transaksi gagal, dibatalkan, atau kedaluwarsa." />
+    <ErrorText text={sale.providerStatus === 'cancelled_by_cashier'
+      ? 'Transaksi dibatalkan. Stok yang ditahan sudah dilepas.'
+      : 'Payment gateway melaporkan transaksi gagal, dibatalkan, atau kedaluwarsa.'} />
     <div className="dialog-actions"><Button kind="primary" onClick={close}>Tutup</Button></div>
+  </Dialog>;
+  if (sale && canceling) return <Dialog title="Batalkan pembayaran QRIS?" description={sale.id} onClose={close} busy={busy}>
+    <p>Pastikan pelanggan sudah berhenti membayar dan dana belum masuk di aplikasi merchant.</p>
+    <ErrorText text={error} />
+    <div className="dialog-actions">
+      <Button disabled={busy} onClick={() => { setCanceling(false); setError(''); }}>Kembali</Button>
+      <Button kind="primary" disabled={busy} onClick={() => perform(() => api('/sales/' + sale.id + '/cancel', { method: 'POST', body: {} }))}>
+        {busy ? 'Memproses…' : 'Batalkan transaksi'}
+      </Button>
+    </div>
   </Dialog>;
   if (sale) {
     return <Dialog title={methodLabels[sale.method]} description={sale.id} onClose={close} busy={busy}>
@@ -267,6 +299,7 @@ function PaymentDialog({ session, draft, onCreated, close, notify }) {
       <ErrorText text={error || (sale.paymentCheckUnavailable ? 'Pemeriksaan gateway sedang tertunda. Anda dapat mencoba lagi pada transaksi ini.' : '')} />
       <div className="dialog-actions">
         {sale.qr && imageError && <Button icon={RefreshCw} onClick={() => { setQrVersion(value => value + 1); setImageError(false); }}>Muat ulang QR</Button>}
+        {sale.provider === 'merchant' && <Button disabled={busy} onClick={() => { setError(''); setCanceling(true); }}>Batalkan</Button>}
         {sale.provider === 'merchant'
           ? <Button kind="primary" icon={Check} disabled={busy} onClick={() => perform(() => api('/sales/' + sale.id + '/confirm', { method: 'POST', body: {} }))}>
             {busy ? 'Memproses…' : 'Dana sudah diterima'}

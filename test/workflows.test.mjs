@@ -53,6 +53,12 @@ async function setupStaffAndProduct(owner, staff, { price = 28000 } = {}) {
   return product.data.id;
 }
 
+async function openShift(cashier, openingCash = 0) {
+  const shift = await cashier('/cash-shifts', { requestId: randomUUID(), openingCash });
+  assert.equal(shift.status, 201);
+  return shift.data.id;
+}
+
 const customer = { name: 'Pelanggan Uji' };
 const staticPayload = '00020101021126160012ID.TEST.QRIS5204581253033605802ID5910KOPI SUDUT6007JAKARTA630444B6';
 
@@ -69,6 +75,7 @@ test('cash and static QRIS update owner reports once each, and unconfigured dyna
   assert.equal((await owner('/owner/overview')).status, 401);
   assert.equal((await owner('/demo', { role: 'owner' })).status, 404);
   const productId = await setupStaffAndProduct(owner, cashier);
+  await openShift(cashier);
   const basket = [{ id: productId, quantity: 2 }];
   assert.equal((await cashier('/owner/overview')).status, 403);
   const baseline = (await owner('/owner/overview')).data.current;
@@ -154,12 +161,18 @@ test('operational payment uses the gateway for settlement and verifies signed no
   const cashier = client();
   assert.equal((await owner('/demo', { role: 'owner' })).status, 404);
   const productId = await setupStaffAndProduct(owner, cashier, { price: 12000 });
+  await openShift(cashier);
+  const stock = '/owner/products/' + productId + '/stock';
+  assert.equal((await owner(stock, { action: 'initial', quantity: 3, minimum: 1, requestId: randomUUID() })).status, 200);
   const order = (await cashier('/sales', {
     method: 'qris_dynamic', requestId: randomUUID(), items: [{ id: productId, quantity: 2 }], customer,
   })).data;
   assert.equal(order.status, 'pending');
   assert.equal(order.qr, true);
   assert.equal(amount, 24000);
+  assert.equal((await owner(stock)).data.stockAvailable, 1);
+  assert.equal((await owner(stock)).data.stockQuantity, 3);
+  assert.equal((await cashier('/sales/' + order.id + '/cancel', {})).status, 403);
   assert.equal((await cashier('/sales/' + order.id + '/confirm', {})).status, 403);
 
   const webhook = { order_id: order.id, status_code: '200', gross_amount: amount + '.00', transaction_status: 'settlement' };
@@ -175,7 +188,119 @@ test('operational payment uses the gateway for settlement and verifies signed no
   assert.equal((await client()('/payments/midtrans/notification', webhook)).status, 200);
   assert.equal((await client()('/payments/midtrans/notification', webhook)).status, 200);
   assert.equal((await cashier('/sales/' + order.id)).data.status, 'paid');
+  assert.equal((await owner(stock)).data.stockQuantity, 1);
   assert.equal((await owner('/owner/notices')).data.count, 1);
+
+  const unpaid = await cashier('/sales', {
+    method: 'qris_dynamic', requestId: randomUUID(), items: [{ id: productId, quantity: 1 }], customer,
+  });
+  assert.equal(unpaid.data.status, 'pending');
+  assert.equal((await owner(stock)).data.stockAvailable, 0);
+  providerStatus = 'expire';
+  assert.equal((await cashier('/sales/' + unpaid.data.id)).data.status, 'failed');
+  assert.equal((await owner(stock)).data.stockAvailable, 1);
+  assert.equal((await owner(stock)).data.stockQuantity, 1);
+});
+
+test('stock reservations prevent overselling and each paid order changes stock once', async t => {
+  const client = await serve(t);
+  const owner = client();
+  const staff = client();
+  const id = await setupStaffAndProduct(owner, staff, { price: 10000 });
+  await openShift(staff);
+  const path = '/owner/products/' + id + '/stock';
+  assert.equal((await staff(path)).status, 403);
+  assert.equal((await owner(path)).data.stockQuantity, null);
+  assert.equal((await owner(path, { action: 'initial', quantity: -1, minimum: 1, requestId: randomUUID() })).status, 400);
+  assert.equal((await owner(path, { action: 'initial', quantity: 2, minimum: 1, requestId: randomUUID() })).status, 200);
+  const settings = (await owner('/owner/settings')).data;
+  assert.equal((await owner('/owner/settings', { ...settings, staticQris: staticPayload }, 'PUT')).status, 200);
+
+  const qris = { method: 'qris_static', requestId: randomUUID(), items: [{ id, quantity: 2 }], customer };
+  const [one, two] = await Promise.all([staff('/sales', qris), staff('/sales', { ...qris, requestId: randomUUID() })]);
+  const pending = [one, two].find(result => result.status === 201)?.data;
+  assert.equal(pending?.status, 'pending');
+  assert.equal([one, two].find(result => result.status === 409)?.data.code, 'STOCK_UNAVAILABLE');
+  assert.equal((await owner(path)).data.stockQuantity, 2);
+  assert.equal((await owner(path)).data.stockAvailable, 0);
+  assert.equal((await staff('/products')).data.rows[0].stockAvailable, 0);
+  assert.equal((await owner(path, { action: 'count', quantity: 1, expectedQuantity: 2, note: 'Hitung fisik', requestId: randomUUID() })).status, 409);
+  assert.equal((await staff('/sales/' + pending.id + '/cancel', {})).data.status, 'failed');
+  assert.equal((await staff('/sales/' + pending.id + '/cancel', {})).status, 200);
+  assert.equal((await staff('/sales/' + pending.id + '/confirm', {})).status, 409);
+  assert.equal((await owner(path)).data.stockAvailable, 2);
+
+  const restock = { action: 'receive', quantity: 1, note: 'Barang datang', requestId: randomUUID() };
+  assert.equal((await owner(path, restock)).status, 200);
+  assert.equal((await owner(path, restock)).status, 200);
+  assert.equal((await owner(path, { ...restock, quantity: 2 })).status, 409);
+  assert.equal((await owner(path)).data.stockQuantity, 3);
+  const cash = { ...qris, method: 'cash', requestId: randomUUID(), cashReceived: 30000 };
+  const [paid, repeated] = await Promise.all([staff('/sales', cash), staff('/sales', cash)]);
+  assert.equal(paid.data.status, 'paid');
+  assert.equal(repeated.data.id, paid.data.id);
+  assert.equal((await owner(path, { action: 'count', quantity: 0, expectedQuantity: 3, note: 'Hitung fisik', requestId: randomUUID() })).data.code,
+    'STOCK_CHANGED');
+  assert.equal((await owner(path, { action: 'count', quantity: 2, expectedQuantity: 1, note: 'Hitung fisik', requestId: randomUUID() })).status, 200);
+  assert.equal((await owner(path, { action: 'minimum', minimum: 2 })).status, 200);
+  const stock = (await owner(path)).data;
+  assert.equal(stock.stockAvailable, 2);
+  assert.equal(stock.stockMinimum, 2);
+  assert.deepEqual(stock.movements.map(row => [row.kind, row.delta, row.balance]), [
+    ['count', 1, 2], ['sale', -2, 1], ['receive', 1, 3], ['initial', 2, 2],
+  ]);
+});
+
+test('closing counts cash after change and late QRIS stays on the original shift', async t => {
+  const client = await serve(t);
+  const owner = client();
+  const staff = client();
+  const other = client();
+  const id = await setupStaffAndProduct(owner, staff, { price: 10000 });
+  const body = { method: 'cash', requestId: randomUUID(), items: [{ id, quantity: 1 }], cashReceived: 15000, customer };
+  assert.equal((await staff('/sales', body)).data.code, 'CASH_SHIFT_REQUIRED');
+  const start = { openingCash: 50000, requestId: randomUUID() };
+  const [opened, replay] = await Promise.all([staff('/cash-shifts', start), staff('/cash-shifts', start)]);
+  assert.equal(opened.status, 201);
+  assert.equal(replay.data.id, opened.data.id);
+  const shiftId = opened.data.id;
+  const close = '/cash-shifts/' + shiftId + '/close';
+  assert.equal((await staff('/cash-shifts', { ...start, requestId: randomUUID() })).status, 409);
+  assert.equal((await staff('/owner/cash-shifts')).status, 403);
+  const account = { name: 'Kasir lain', username: 'petugas-lain', password: 'example-only-other-password' };
+  assert.equal((await owner('/owner/employees', account)).status, 201);
+  assert.equal((await other('/login', account)).status, 200);
+  assert.deepEqual((await other('/cash-shifts')).data.rows, []);
+  assert.equal((await other(close, { countedCash: 0 })).status, 404);
+
+  const settings = (await owner('/owner/settings')).data;
+  assert.equal((await owner('/owner/settings', { ...settings, staticQris: staticPayload }, 'PUT')).status, 200);
+  const paid = await staff('/sales', { ...body, shiftId });
+  const qris = await staff('/sales', { ...body, shiftId, method: 'qris_static', requestId: randomUUID() });
+  assert.equal(paid.data.status, 'paid');
+  assert.equal(qris.data.status, 'pending');
+  assert.equal((await staff(close, { countedCash: 59000 })).status, 200);
+  assert.equal((await staff(close, { countedCash: 59000 })).status, 200);
+  assert.equal((await staff(close, { countedCash: 60000 })).status, 409);
+  const next = await openShift(staff, 20000);
+  assert.equal((await staff('/sales', { ...body, shiftId, requestId: randomUUID() })).data.code, 'CASH_SHIFT_REQUIRED');
+  assert.equal((await staff('/sales', { ...body, shiftId })).data.id, paid.data.id);
+  const confirm = '/sales/' + qris.data.id + '/confirm';
+  assert.equal((await staff(confirm, {})).data.status, 'paid');
+  assert.equal((await staff(confirm, {})).data.status, 'paid');
+
+  const [current, previous] = (await owner('/owner/cash-shifts')).data.rows;
+  assert.equal(current.id, next);
+  assert.equal(current.expectedCash, 20000);
+  assert.equal(current.qrisSales, 0);
+  assert.equal(previous.id, shiftId);
+  assert.ok(previous.closedAt);
+  assert.equal(previous.expectedCash, 60000);
+  assert.equal(previous.cashSales, 10000);
+  assert.equal(previous.countedCash, 59000);
+  assert.equal(previous.difference, -1000);
+  assert.equal(previous.qrisSales, 10000);
+  assert.equal(previous.pendingSales, 0);
 });
 
 test('attendance requires a selfie and one-use liveness challenge, and preserves the GPS result', async t => {
@@ -246,6 +371,12 @@ test('owners can manage another outlet and export scoped sales, and staff stay i
   });
   assert.equal(account.status, 201);
   assert.equal((await staff('/login', { username: 'kasir-cikini', password: 'kasir-cikini-123456' })).data.store.id, outletId);
+  await openShift(staff);
+  const stock = '/owner/products/' + productId + '/stock';
+  assert.equal((await owner(stock)).status, 404);
+  assert.equal((await owner(stock + scope, { action: 'initial', quantity: 4, minimum: 1, requestId: randomUUID() })).status, 200);
+  assert.deepEqual((await owner('/owner/cash-shifts')).data.rows, []);
+  assert.equal((await owner('/owner/cash-shifts' + scope)).data.rows.length, 1);
   const catalog = await staff('/products?outletId=1');
   assert.equal(catalog.data.rows.length, 1);
   assert.equal(catalog.data.rows[0].id, productId);
@@ -255,6 +386,7 @@ test('owners can manage another outlet and export scoped sales, and staff stay i
   const sale = await staff('/sales', { ...checkout, items: [{ id: productId, quantity: 2 }] });
   assert.equal(sale.data.status, 'paid');
   assert.equal(sale.data.amount, 50000);
+  assert.equal((await owner(stock + scope)).data.stockQuantity, 2);
   assert.deepEqual((await owner('/owner/overview')).data.current, baseline);
   assert.equal((await owner('/owner/overview' + scope)).data.current.revenue, 50000);
   assert.equal((await owner('/owner/notices' + scope)).data.count, 1);
@@ -289,6 +421,7 @@ test('POS applies the best scheduled promotion, stores customer contacts, and sn
   const owner = client();
   const staff = client();
   await setupStaffAndProduct(owner, staff);
+  await openShift(staff);
   const product = (await owner('/products')).data.rows[0];
   const one = [{ id: product.id, quantity: 1 }];
   assert.equal((await owner('/owner/products/' + product.id, {
@@ -405,6 +538,7 @@ test('the operational database retains users and rejects legacy demo databases',
       const product = reopened.prepare('SELECT outlet_id,cost_total FROM products WHERE name=?').get('Produk lama');
       assert.equal(product.outlet_id, 1);
       assert.equal(product.cost_total, 0);
+      assert.equal(reopened.prepare('SELECT stock_quantity FROM products WHERE name=?').get('Produk lama').stock_quantity, null);
     } finally {
       reopened.close();
     }

@@ -54,6 +54,12 @@ Di **Ringkasan**, pilih bulan dan klik **Atur target**. Pencapaian dihitung dari
 
 Di **Promo**, pemilik menentukan potongan persentase atau rupiah serta waktu mulai dan berakhir dalam WIB. Kasir menerapkan satu promo aktif yang memberi potongan terbesar pada keranjang. Saat checkout, kasir mengisi nama pelanggan dan dapat menambahkan nomor telepon. Pemilik melihat data tersebut di **Pelanggan**. Pembelian dengan nomor yang sama tercatat di satu kontak dalam outlet. Entri tanpa nomor dicatat per transaksi. Setelah transaksi lunas, **Cetak struk** membuka pengaturan cetak browser dengan rincian barang, harga asli, diskon jika berlaku, dan total bayar.
 
+## Stok dan shift kasir
+
+- Di **Produk → Stok**, pemilik mengisi stok awal dan batas minimum untuk tiap produk di outlet yang dipilih. Formulir yang sama mencatat barang masuk, koreksi jumlah fisik, dan perubahan batas minimum. **Perlu restok** menampilkan produk aktif yang stok tersedianya sudah mencapai batas minimum atau habis.
+- Pesanan baru menahan stok saat menunggu pembayaran. Stok fisik berkurang saat transaksi lunas. Transaksi gagal atau pembatalan melepas stok yang ditahan. Untuk QRIS merchant yang belum dibayar, kasir bisa membatalkan dari **Riwayat kasir** setelah memastikan dana belum masuk. Pelacakan berlaku untuk transaksi yang dibuat sesudah stok awal diisi.
+- Di **Kasir → Buka kas**, karyawan memasukkan saldo awal sebelum menerima pembayaran. Saat memilih **Tutup kas**, karyawan mencatat uang tunai di laci. Kelola membandingkan jumlah ini dengan saldo awal ditambah penjualan tunai setelah kembalian. Pemilik melihat rekap per outlet di **Shift kasir**. QRIS ditampilkan terpisah dan pembayaran yang selesai belakangan tetap ditambahkan pada shift asal.
+
 Simpan database di volume persisten. Tanggal, posisi, dan selfie absensi mengikuti kebijakan privasi tempat kerja. Aplikasi ini belum menangani pengembalian dana dari gateway.
 
 [Model MediaPipe Face Landmarker](https://developers.google.com/mediapipe/solutions/vision/face_landmarker)

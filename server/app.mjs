@@ -8,8 +8,10 @@ import { dynamicQris, GatewayError, validStaticQris } from './qris.mjs';
 import { searchAddress } from './address-search.mjs';
 import { registerBusinessRoutes } from './business-routes.mjs';
 import { checkoutItems, customerFields, priceOrder, rememberCustomer } from './commerce.mjs';
-import { RequestError, coordinate, dayParam, fail, recordId, reportRange, requiredText } from './request.mjs';
+import { RequestError, coordinate, dayParam, fail, recordId, reportRange, requiredText, validRequestId } from './request.mjs';
 import { planView, registerBillingRoutes, requireFullPlan, trialEnd } from './billing.mjs';
+import { deductReservedStock, registerStockRoutes, releaseStock, reserveStock, stockAvailableColumn, stockColumns } from './inventory.mjs';
+import { openCashShift, registerCashShiftRoutes } from './cash-shifts.mjs';
 
 const tokenHash = value => createHash('sha256').update(value).digest('hex');
 const rupiah = value => 'Rp' + value.toLocaleString('id-ID');
@@ -275,6 +277,8 @@ export function createApp(database, {
   }];
   registerBusinessRoutes(app, db, owner, premiumOwner);
   registerBillingRoutes(app, db, { owner: billingOwner, reviewer, staticQris: subscriptionQris });
+  registerStockRoutes(app, db, owner);
+  registerCashShiftRoutes(app, db, { owner, employee });
 
   app.post('/api/owner/outlets', premiumOwner, async (req, res) => {
     const name = requiredText(req.body?.name, 70, 'Nama usaha');
@@ -502,11 +506,12 @@ export function createApp(database, {
   });
 
   app.get('/api/products', auth(), async (req, res) => {
-    const base = 'SELECT id,name,category,price,active';
+    const base = 'SELECT id,name,category,price,active,';
     if (req.user.role === 'employee') {
-      return res.json({ rows: await db.all(base + ' FROM products WHERE outlet_id = ? AND active = 1 ORDER BY id', [req.outlet.id]) });
+      const rows = await db.all(base + stockAvailableColumn + ' FROM products WHERE outlet_id = ? AND active = 1 ORDER BY id', [req.outlet.id]);
+      return res.json({ rows });
     }
-    const rows = await db.all(base + ',cost_components,cost_total FROM products WHERE outlet_id = ? ORDER BY id', [req.outlet.id]);
+    const rows = await db.all(base + stockColumns + ',cost_components,cost_total FROM products WHERE outlet_id = ? ORDER BY id', [req.outlet.id]);
     res.json({ rows: rows.map(({ cost_components, cost_total, ...row }) => ({
       ...row, costComponents: JSON.parse(cost_components), costTotal: cost_total,
     })) });
@@ -637,6 +642,7 @@ export function createApp(database, {
       WHERE id=? AND status='pending'
     `, [providerStatus, timestamp, localDay(date), sale.id]);
     if (updated) {
+      await deductReservedStock(tx, sale, timestamp);
       const title = sale.amount === 0 ? 'Transaksi promo gratis tercatat'
         : sale.method === 'cash' ? 'Penjualan tunai tercatat'
         : sale.provider === 'merchant' ? 'QRIS statis dikonfirmasi kasir'
@@ -646,12 +652,24 @@ export function createApp(database, {
     }
   }
 
+  async function failPendingSale(tx, saleId, providerStatus) {
+    const changed = await tx.run("UPDATE sales SET status='failed',provider_status=? WHERE id=? AND status='pending'",
+      [providerStatus, saleId]);
+    if (changed) await releaseStock(tx, saleId);
+    return changed;
+  }
+
   function updateFromGateway(sale, data) {
     if (!data || data.order_id !== sale.id || Number(data.gross_amount) !== sale.amount
       || data.payment_type !== 'qris' || (data.currency && data.currency !== 'IDR')) return;
     const status = data.transaction_status;
     const qr = gateway.qr(data);
     return db.transaction(async tx => {
+      await tx.lockOutlet(sale.outlet_id);
+      if (['deny', 'cancel', 'expire', 'failure'].includes(status)) {
+        await failPendingSale(tx, sale.id, status);
+        return;
+      }
       await tx.run(`
         UPDATE sales SET provider_status=?, qr_value=COALESCE(?,qr_value), qr_url=COALESCE(?,qr_url)
         WHERE id=? AND status='pending'
@@ -662,8 +680,6 @@ export function createApp(database, {
         const paidTime = serverTime >= Date.parse(sale.created_at) - 60000 && serverTime <= Date.now() + 60000
           ? new Date(serverTime) : new Date();
         await settle(tx, sale, status, paidTime);
-      } else if (['deny', 'cancel', 'expire', 'failure'].includes(status)) {
-        await tx.run("UPDATE sales SET status = 'failed' WHERE id = ? AND status = 'pending'", [sale.id]);
       }
     });
   }
@@ -697,14 +713,21 @@ export function createApp(database, {
   });
 
   app.get('/api/sales', employee, async (req, res) => {
-    const rows = await db.all(saleJoin + 'WHERE s.employee_id = ? AND s.outlet_id = ? ORDER BY created_at DESC LIMIT 20',
-      [req.user.id, req.outlet.id]);
+    const scope = [req.user.id, req.outlet.id];
+    const rows = await db.all(saleJoin + `
+      WHERE s.employee_id=? AND s.outlet_id=? AND (
+        s.status='pending' OR s.id IN (
+          SELECT id FROM sales WHERE employee_id=? AND outlet_id=? ORDER BY created_at DESC,id DESC LIMIT 20
+        )
+      )
+      ORDER BY (s.status='pending') DESC,s.created_at DESC,s.id DESC
+    `, [...scope, ...scope]);
     res.json({ rows: rows.map(publicSale) });
   });
 
   app.post('/api/sales', employee, async (req, res) => {
-    const { method, requestId, cashReceived, quote } = req.body ?? {};
-    if (!methods.includes(method) || typeof requestId !== 'string' || !/^[a-z0-9-]{16,64}$/i.test(requestId)) {
+    const { method, requestId, cashReceived, quote, shiftId } = req.body ?? {};
+    if (!methods.includes(method) || !validRequestId(requestId)) {
       fail(400, 'Pilih metode pembayaran yang valid.');
     }
     if (method === 'qris_dynamic') requireFullPlan(req.plan);
@@ -715,17 +738,23 @@ export function createApp(database, {
       const contact = await tx.get('SELECT phone FROM customers WHERE id = ? AND outlet_id = ?', [saved.customer_id, req.outlet.id]);
       if (saved.outlet_id !== req.outlet.id || saved.method !== method || JSON.stringify(order) !== JSON.stringify(items)
         || saved.customer_name !== customer.name || contact?.phone !== customer.phone
+        || (shiftId !== undefined && saved.cash_shift_id !== shiftId)
         || (method === 'cash' && saved.cash_received !== cashReceived)) fail(409, 'Percobaan pembayaran ini sudah dipakai.');
       return saved;
     }
     const sale = await db.transaction(async tx => {
+      await tx.lockOutlet(req.outlet.id);
       const previous = () => tx.get('SELECT * FROM sales WHERE employee_id = ? AND request_id = ?', [req.user.id, requestId]);
       const saved = await previous();
       if (saved) return repeatCheckout(tx, saved);
 
+      const shift = await openCashShift(tx, req.outlet.id, req.user.id);
+      if (!shift || (shiftId !== undefined && shiftId !== shift.id)) {
+        fail(409, 'Shift kasir sudah berubah atau belum dibuka. Periksa shift sebelum melanjutkan.', 'CASH_SHIFT_REQUIRED');
+      }
       const timestamp = new Date().toISOString();
       const price = await priceOrder(tx, req.outlet.id, order, timestamp);
-      const { items, amount, subtotal, discount, promo, hpp } = price;
+      const { items, trackedItems, amount, subtotal, discount, promo, hpp } = price;
       if (quote !== undefined && quote !== quoteView(price).quote) {
         fail(409, 'Harga atau promo berubah. Periksa kembali total pembayaran.', 'QUOTE_CHANGED');
       }
@@ -744,16 +773,17 @@ export function createApp(database, {
       const contact = await rememberCustomer(tx, req.outlet.id, customer, timestamp, id);
       const created = await tx.get(`
         INSERT INTO sales (id,request_id,employee_id,outlet_id,method,status,provider,items,amount,cash_received,qr_value,created_at,
-          subtotal,discount_amount,promotion_id,promotion_name,customer_id,customer_name,hpp_total)
-        VALUES (?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?)
+          subtotal,discount_amount,promotion_id,promotion_name,customer_id,customer_name,hpp_total,cash_shift_id)
+        VALUES (?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT (employee_id,request_id) DO NOTHING RETURNING *
       `, [id, requestId, req.user.id, req.outlet.id, method, provider, JSON.stringify(items), amount,
         method === 'cash' ? cashReceived : null, qr, timestamp,
-        subtotal, discount, promo?.id ?? null, promo?.name ?? null, contact.id, customer.name, hpp]);
+        subtotal, discount, promo?.id ?? null, promo?.name ?? null, contact.id, customer.name, hpp, shift.id]);
       if (!created) {
         if (!customer.phone) await tx.run('DELETE FROM customers WHERE id = ?', [contact.id]);
         return repeatCheckout(tx, await previous());
       }
+      await reserveStock(tx, id, trackedItems);
       if (method !== 'cash') return created;
       await settle(tx, created, amount ? 'cash_received' : 'promo_full');
       return saleById(id, tx);
@@ -822,9 +852,25 @@ export function createApp(database, {
     if (sale.method === 'cash' || sale.provider !== 'merchant') {
       fail(403, 'Status transaksi ini ditetapkan oleh metode pembayaran.');
     }
-    if (sale.status === 'failed') fail(409, 'Transaksi sudah berakhir.');
-    await db.transaction(tx => settle(tx, sale, 'merchant_confirmed'));
-    res.json(publicSale(await saleById(sale.id)));
+    const updated = await db.transaction(async tx => {
+      await tx.lockOutlet(req.outlet.id);
+      await settle(tx, sale, 'merchant_confirmed');
+      return saleById(sale.id, tx);
+    });
+    if (updated.status === 'failed') fail(409, 'Transaksi sudah berakhir.');
+    res.json(publicSale(updated));
+  });
+
+  app.post('/api/sales/:id/cancel', employee, async (req, res) => {
+    const sale = await employeeSale(req);
+    if (sale.provider !== 'merchant') fail(403, 'Pembatalan dari kasir hanya tersedia untuk QRIS merchant.');
+    const updated = await db.transaction(async tx => {
+      await tx.lockOutlet(req.outlet.id);
+      await failPendingSale(tx, sale.id, 'cancelled_by_cashier');
+      return saleById(sale.id, tx);
+    });
+    if (updated.status === 'paid') fail(409, 'Transaksi sudah lunas.');
+    res.json(publicSale(updated));
   });
 
   app.post('/api/payments/midtrans/notification', async (req, res) => {

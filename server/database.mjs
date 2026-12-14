@@ -1,11 +1,15 @@
 import { Pool, types } from '@neondatabase/serverless';
-import { commerceMigration, databaseSchema, initialRows, migrateFirstOutlet, outletIndexes, outletMigrationColumns, subscriptionMigration, verifyMode } from './store.mjs';
+import {
+  commerceMigration, databaseSchema, initialRows, migrateFirstOutlet, outletIndexes, outletMigrationColumns,
+  stockAndCashMigration, subscriptionMigration, verifyMode,
+} from './store.mjs';
 
 function sqliteConnection(raw) {
   return {
     get: (sql, args = []) => raw.prepare(sql).get(...args),
     all: (sql, args = []) => raw.prepare(sql).all(...args),
     run: (sql, args = []) => raw.prepare(sql).run(...args).changes,
+    lockOutlet: () => {}, // BEGIN IMMEDIATE already serializes SQLite writes.
   };
 }
 
@@ -48,6 +52,8 @@ function postgresConnection(client) {
     async get(sql, args) { return (await query(sql, args)).rows[0]; },
     async all(sql, args) { return (await query(sql, args)).rows; },
     async run(sql, args) { return (await query(sql, args)).rowCount; },
+    // Checkout, inventory changes and shift changes acquire this lock before reading mutable state.
+    async lockOutlet(id) { await query('SELECT id FROM outlets WHERE id = ? FOR NO KEY UPDATE', [id]); },
   };
 }
 
@@ -113,6 +119,9 @@ export async function openPostgres(connectionString, options) {
       }
       if (!await tx.get('SELECT version FROM schema_migrations WHERE version = 3')) {
         await tx.run(subscriptionMigration(true));
+      }
+      if (!await tx.get('SELECT version FROM schema_migrations WHERE version = 4')) {
+        await tx.run(stockAndCashMigration(true));
       }
     });
     return db;

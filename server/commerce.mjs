@@ -1,4 +1,5 @@
 import { dayParam, fail, requiredText } from './request.mjs';
+import { stockAvailableColumn } from './inventory.mjs';
 
 export function checkoutItems(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 30) fail(400, 'Keranjang belum valid.');
@@ -14,14 +15,21 @@ export function checkoutItems(value) {
 export async function priceOrder(connection, outletId, order, timestamp) {
   const ids = order.map(({ id }) => id);
   const products = await connection.all(`
-    SELECT id,name,price,cost_components,cost_total FROM products
+    SELECT id,name,price,cost_components,cost_total,${stockAvailableColumn} FROM products
     WHERE outlet_id = ? AND active = 1 AND id IN (${ids.map(() => '?').join(',')})
   `, [outletId, ...ids]);
   let hpp = 0;
   let hppKnown = true;
+  const trackedItems = [];
   const items = order.map(({ id, quantity }) => {
     const product = products.find(row => row.id === id);
     if (!product) fail(409, 'Salah satu produk sudah tidak tersedia. Muat ulang katalog.');
+    if (product.stockAvailable !== null) {
+      if (quantity > product.stockAvailable) {
+        fail(409, 'Stok ' + product.name + ' tersedia ' + product.stockAvailable + ' unit.', 'STOCK_UNAVAILABLE');
+      }
+      trackedItems.push({ id, quantity });
+    }
     if (!JSON.parse(product.cost_components).length) hppKnown = false;
     hpp += product.cost_total * quantity;
     return { id, name: product.name, price: product.price, quantity };
@@ -41,7 +49,7 @@ export async function priceOrder(connection, outletId, order, timestamp) {
       discount = reduction;
     }
   }
-  return { items, subtotal, discount, promo, amount: subtotal - discount, hpp: hppKnown ? hpp : null };
+  return { items, trackedItems, subtotal, discount, promo, amount: subtotal - discount, hpp: hppKnown ? hpp : null };
 }
 
 export function customerFields(body) {

@@ -120,6 +120,7 @@ test('signed Clerk signup isolates businesses, expires a five-day trial, and unl
   const cashier = client();
   assert.equal((await cashier('/login', staff)).data.plan.state, 'trial');
   assert.equal((await cashier('/attendance')).status, 200);
+  assert.equal((await cashier('/cash-shifts', { openingCash: 0, requestId: randomUUID() })).status, 201);
   const basket = { items: [{ id: created.data.id, quantity: 1 }], customer: { name: 'Pelanggan Uji' } };
   assert.equal((await cashier('/sales', { ...basket, requestId: randomUUID(), method: 'qris_dynamic' })).data.code, 'PLAN_REQUIRED');
   assert.equal((await cashier('/sales', { ...basket, requestId: randomUUID(), method: 'cash', cashReceived: 25000 })).data.status, 'paid');

@@ -8,7 +8,7 @@ import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import {
   ArrowRight, Bell, Box, Calculator, ChartNoAxesCombined, Check, ChevronDown, ChevronRight, ChevronsUpDown, CreditCard,
-  Coffee, LayoutDashboard, Link2, LockKeyhole, LogOut, Menu, Plus, Settings, ShieldCheck, ShoppingCart, Store, Tags, UserRound, Users, X,
+  Coffee, LayoutDashboard, Link2, LockKeyhole, LogOut, Menu, Plus, Settings, ShieldCheck, ShoppingCart, Store, Tags, UserRound, Users, Wallet, X,
   CalendarCheck,
 } from 'lucide-react';
 import {
@@ -17,6 +17,7 @@ import {
 import { AttendancePage, CatalogPage, OutletOverview, Overview, SalesPage, SettingsPage } from './owner.jsx';
 import { CustomersPage, ProfitPage, PromotionsPage } from './business.jsx';
 import { EmployeeAttendance, PointOfSale } from './employee.jsx';
+import { CashShiftsPage } from './cash-shifts.jsx';
 import { ThemeControl, useThemePreference } from './theme.jsx';
 import { BillingPage, BillingReview, PlanBanner, PlanGate } from './billing.jsx';
 import './style.css';
@@ -29,6 +30,7 @@ const ownerMenus = [
     { id: 'ringkasan', label: 'Ringkasan', icon: LayoutDashboard },
     { id: 'semua-outlet', label: 'Semua outlet', icon: Store },
     { id: 'penjualan', label: 'Penjualan', icon: ChartNoAxesCombined },
+    { id: 'shift-kasir', label: 'Shift kasir', icon: Wallet },
     { id: 'laba-rugi', label: 'Laba rugi', icon: Calculator },
     { id: 'absensi', label: 'Absensi', icon: CalendarCheck },
   ] },
@@ -286,6 +288,9 @@ function Workspace({ session, updateSession, logout, notify, lenis, theme, conne
       break;
     case 'penjualan':
       content = <SalesPage full={plan.full} upgrade={upgrade} notify={notify} />;
+      break;
+    case 'shift-kasir':
+      content = <CashShiftsPage session={outletSession} />;
       break;
     case 'laba-rugi':
       content = <ProfitPage />;

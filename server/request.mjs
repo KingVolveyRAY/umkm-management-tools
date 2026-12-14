@@ -42,3 +42,5 @@ export function recordId(value) {
   if (!/^\d+$/.test(value) || id < 1 || id > 2147483647) fail(404, 'Data tidak ditemukan.');
   return id;
 }
+
+export const validRequestId = value => typeof value === 'string' && /^[a-z0-9-]{16,64}$/i.test(value);

@@ -9,6 +9,7 @@ import {
   IconTile, locationStates, methodLabels, MetricValue, money, monthLabel, NoticeList, number, Pending, Receipt, ResourceState,
   SaleTable, SectionHeading, shift, timeLabel, today, Trend, useApiImage, useOutletApi, useOutletId, useResource, WordTitle,
 } from './common.jsx';
+import { needsRestock, StockEditor } from './inventory.jsx';
 
 const OutletMap = lazy(() => import('./outlet-map.jsx'));
 
@@ -387,7 +388,12 @@ export function CatalogPage({ employees = false, notify }) {
   const endpoint = employees ? '/owner/employees' : '/owner/products';
   const { data, error, reload } = useResource(employees ? endpoint : '/products');
   const [editor, setEditor] = useState(null);
+  const [stockEditor, setStockEditor] = useState(null);
+  const [lowStockOnly, setLowStockOnly] = useState(false);
   const noun = employees ? 'karyawan' : 'produk';
+  const rows = data?.rows ?? [];
+  const lowStock = employees ? [] : rows.filter(needsRestock);
+  const visible = lowStockOnly ? lowStock : rows;
   const openForm = row => setEditor({
     id: row?.id, name: row?.name ?? '', category: row?.category ?? '', price: row?.price ?? '',
     username: row?.username ?? '', password: '', active: row ? Boolean(row.active) : true,
@@ -399,25 +405,46 @@ export function CatalogPage({ employees = false, notify }) {
       <Button kind="primary" icon={Plus} onClick={() => openForm()}>Tambah {noun}</Button>
     </SectionHeading>
     <Card className="panel">
-      <header className="panel-header"><div><WordTitle>{'Daftar ' + noun}</WordTitle><p>{data ? data.rows.length + ' ' + noun : 'Memuat daftar'}</p></div></header>
-      {!data ? <ResourceState error={error} reload={reload} /> : !data.rows.length
-        ? <Empty icon={employees ? Users : Package} title={'Belum ada ' + noun}>Tambahkan {noun} untuk mulai menggunakan kasir.</Empty>
+      <header className="panel-header">
+        <div><WordTitle>{'Daftar ' + noun}</WordTitle><p>{data ? visible.length + ' ' + noun : 'Memuat daftar'}</p></div>
+        {(lowStock.length > 0 || lowStockOnly) && <Button icon={Package} kind={lowStockOnly ? 'primary' : 'secondary'}
+          aria-pressed={lowStockOnly} onClick={() => setLowStockOnly(value => !value)}>Perlu restok ({lowStock.length})</Button>}
+      </header>
+      {!data ? <ResourceState error={error} reload={reload} /> : !visible.length
+        ? <Empty icon={employees ? Users : Package} title={lowStockOnly ? 'Stok tersedia mencukupi' : 'Belum ada ' + noun}>
+          {!lowStockOnly && 'Tambahkan ' + noun + ' untuk mulai menggunakan kasir.'}
+        </Empty>
         : <div className="table-overflow"><table>
           <thead><tr><th>Nama</th><th>{employees ? 'Nama pengguna' : 'Kategori'}</th>
-            {!employees && <><th>Harga</th><th>HPP per produk</th><th>Laba/rugi per unit</th></>}<th>Status</th><th className="align-right">Aksi</th></tr></thead>
-          <tbody>{data.rows.map((row, index) => <tr key={row.id}>
+            {!employees && <><th>Harga</th><th>HPP per produk</th><th>Laba/rugi per unit</th><th>Stok tersedia</th></>}<th>Status</th><th className="align-right">Aksi</th></tr></thead>
+          <tbody>{visible.map((row, index) => <tr key={row.id}>
             <td><div className="person-cell">{employees ? <Avatar name={row.name} color={['green', 'blue', 'amber', 'purple'][index % 4]} /> : <IconTile icon={Coffee} color="amber" />}<strong>{row.name}</strong></div></td>
             <td>{employees ? row.username : row.category}</td>
             {!employees && <><td className="amount-cell">{money(row.price)}</td>
               <td className="amount-cell">{row.costComponents.length ? money(row.costTotal) : '—'}</td>
               <td className={'amount-cell' + (row.costTotal > row.price ? ' negative-value' : '')}>
                 {row.costComponents.length ? money(row.price - row.costTotal) : '—'}
-              </td></>}
+              </td>
+              <td>{row.stockAvailable == null ? 'Belum dilacak' : <div className="stock-cell">
+                <strong>{number(row.stockAvailable)} unit</strong>
+                {needsRestock(row) && <Badge color={row.stockAvailable === 0 ? 'red' : 'amber'}>
+                  {row.stockAvailable === 0 ? 'Habis' : 'Menipis'}
+                </Badge>}
+              </div>}</td>
+            </>}
             <td><Badge color={row.active ? 'green' : 'neutral'}>{row.active ? 'Aktif' : 'Nonaktif'}</Badge></td>
-            <td className="align-right"><Button icon={Pencil} onClick={() => openForm(row)} aria-label={'Edit ' + row.name}>Edit</Button></td>
+            <td className="align-right"><div className="catalog-actions">
+              {!employees && <Button icon={Package} onClick={() => setStockEditor(row)} aria-label={'Kelola stok ' + row.name}>Stok</Button>}
+              <Button icon={Pencil} onClick={() => openForm(row)} aria-label={'Edit ' + row.name}>Edit</Button>
+            </div></td>
           </tr>)}</tbody>
         </table></div>}
     </Card>
+    {stockEditor && <StockEditor product={stockEditor} close={() => setStockEditor(null)} saved={() => {
+      setStockEditor(null);
+      reload();
+      notify('Stok berhasil disimpan.');
+    }} />}
     {editor && <CatalogEditor employees={employees} noun={noun} editor={editor} close={() => setEditor(null)} save={async fields => {
       await api(endpoint + (editor.id ? '/' + editor.id : ''), { method: editor.id ? 'PUT' : 'POST', body: fields });
       setEditor(null);
